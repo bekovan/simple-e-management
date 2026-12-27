@@ -190,6 +190,4 @@ class SimpleEnergyManagementOptionsFlow(OptionsFlowWithReload):
         suggested = {key: value for key, value in current.items() if value}
         if suggested:
             schema = self.add_suggested_values_to_schema(schema, suggested)
-        return self.async_show_form(
-            step_id="init", data_schema=schema, errors=errors
-        )
+        return self.async_show_form(step_id="init", data_schema=schema, errors=errors)
