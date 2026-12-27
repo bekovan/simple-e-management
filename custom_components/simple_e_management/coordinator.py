@@ -1,0 +1,278 @@
+"""DataUpdateCoordinator for Simple Energy Management."""
+
+from dataclasses import dataclass
+from datetime import timedelta
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+
+from .const import (
+    CONF_CAR_SOC_ENTITY,
+    CONF_CHARGER_CHARGING_ENTITY,
+    CONF_CHARGER_CURRENT_LIMIT_ENTITY,
+    CONF_CHARGER_ENERGY_ENTITY,
+    CONF_CHARGER_POWER_ENTITY,
+    CONF_GRID_POWER_ENTITY,
+    CONF_INVERTER_POWER_ENTITY,
+    CONF_P1_POWER_ENTITY,
+    CONF_PHASES,
+    DEFAULT_GRID_POWER_LIMIT_W,
+    DEFAULT_MANUAL_CURRENT,
+    DEFAULT_MIN_CURRENT,
+    DEFAULT_MODE,
+    DEFAULT_PHASES,
+    DEFAULT_SCAN_INTERVAL,
+    DEFAULT_START_DELAY_S,
+    DEFAULT_STOP_DELAY_S,
+    DEFAULT_TARGET_SOC,
+    DOMAIN,
+    GRID_OVER_DELAY_S,
+    GRID_RECOVERY_S,
+    LOGGER,
+    MAX_GRID_POWER_LIMIT_W,
+    MIN_CURRENT_CHANGE_A,
+    OPTION_GRID_POWER_LIMIT_W,
+    OPTION_MANUAL_CURRENT,
+    OPTION_MIN_CURRENT,
+    OPTION_MODE,
+    OPTION_START_DELAY_S,
+    OPTION_STOP_DELAY_S,
+    OPTION_TARGET,
+    OPTION_TARGET_SOC,
+    SUPPORTED_PHASES,
+)
+from .vendor.sem import ChargeController, ChargeDecision, EnergySnapshot
+
+
+@dataclass
+class SEMData:
+    """Data published to the entities of this integration."""
+
+    snapshot: EnergySnapshot
+    decision: ChargeDecision
+    current_limit_a: float | None
+
+
+type SimpleEnergyConfigEntry = ConfigEntry[SimpleEnergyCoordinator]
+
+
+class SimpleEnergyCoordinator(DataUpdateCoordinator[SEMData]):
+    """Poll the source entities, decide the charge limit and apply it."""
+
+    config_entry: SimpleEnergyConfigEntry
+
+    def __init__(self, hass: HomeAssistant, entry: SimpleEnergyConfigEntry) -> None:
+        """Initialize the coordinator from a config entry."""
+        super().__init__(
+            hass,
+            LOGGER,
+            name=DOMAIN,
+            update_interval=timedelta(seconds=DEFAULT_SCAN_INTERVAL),
+        )
+        self.config_entry = entry
+        raw_phases = entry.data.get(CONF_PHASES, DEFAULT_PHASES)
+        phases = int(raw_phases) if str(raw_phases) in ("1", "3") else DEFAULT_PHASES
+        if phases not in SUPPORTED_PHASES:
+            phases = DEFAULT_PHASES
+        self.controller = ChargeController(phases=phases)
+        options = entry.options
+        self.car_soc_entity: str | None = (
+            options[CONF_CAR_SOC_ENTITY]
+            if CONF_CAR_SOC_ENTITY in options
+            else entry.data.get(CONF_CAR_SOC_ENTITY)
+        ) or None
+        self.grid_power_entity: str | None = (
+            options[CONF_GRID_POWER_ENTITY]
+            if CONF_GRID_POWER_ENTITY in options
+            else entry.data.get(CONF_GRID_POWER_ENTITY)
+        ) or None
+        self.mode: str = options.get(OPTION_MODE, DEFAULT_MODE)
+        self.target_kwh: float = float(options.get(OPTION_TARGET, 0.0))
+        self.target_soc: float = float(
+            options.get(OPTION_TARGET_SOC, DEFAULT_TARGET_SOC)
+        )
+        self.grid_power_limit_w: float = float(
+            options.get(OPTION_GRID_POWER_LIMIT_W, DEFAULT_GRID_POWER_LIMIT_W)
+        )
+        self.manual_current_a: float = float(
+            options.get(OPTION_MANUAL_CURRENT, DEFAULT_MANUAL_CURRENT)
+        )
+        self.min_current_a: float = float(
+            options.get(OPTION_MIN_CURRENT, DEFAULT_MIN_CURRENT)
+        )
+        self.start_delay_s: float = max(
+            0.0, float(options.get(OPTION_START_DELAY_S, DEFAULT_START_DELAY_S))
+        )
+        self.stop_delay_s: float = max(
+            0.0, float(options.get(OPTION_STOP_DELAY_S, DEFAULT_STOP_DELAY_S))
+        )
+        self._last_written_current: float | None = None
+
+    def _state_value(self, entity_id: str | None) -> str | None:
+        """Return a raw state string, or None when the source is unusable."""
+        if not entity_id:
+            return None
+        state = self.hass.states.get(entity_id)
+        if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            return None
+        return state.state
+
+    def _read_float(self, entity_id: str | None) -> float | None:
+        """Read a numeric state, returning None for invalid values."""
+        raw = self._state_value(entity_id)
+        if raw is None:
+            return None
+        try:
+            return float(raw)
+        except ValueError:
+            return None
+
+    def _read_bool(self, entity_id: str | None) -> bool | None:
+        """Read an on/off state, returning None when unavailable."""
+        raw = self._state_value(entity_id)
+        if raw is None:
+            return None
+        return raw == STATE_ON
+
+    def _can_write(self, data: SEMData) -> bool:
+        """Guard outputs: never act on missing source data."""
+        if data.current_limit_a is None:
+            return False
+        if data.decision.desired_current_a == 0.0:
+            return True
+        if data.decision.target_reached:
+            return True
+        if self.mode == "surplus" and data.snapshot.p1_power_w is None:
+            return False
+        return not (
+            (self.target_kwh > 0 and data.snapshot.cumulative_energy_kwh is None)
+            or (
+                self.car_soc_entity
+                and self.target_soc > 0
+                and data.snapshot.car_soc_pct is None
+            )
+            or (self.grid_power_limit_w > 0 and data.snapshot.grid_power_w is None)
+        )
+
+    async def _async_update_data(self) -> SEMData:
+        """Read all sources, compute the decision and write the charger limit."""
+        source = self.config_entry.data
+        use_soc = bool(self.car_soc_entity)
+        current_limit_a = self._read_float(source[CONF_CHARGER_CURRENT_LIMIT_ENTITY])
+        snapshot = EnergySnapshot(
+            p1_power_w=self._read_float(source[CONF_P1_POWER_ENTITY]),
+            pv_power_w=self._read_float(source.get(CONF_INVERTER_POWER_ENTITY)),
+            charger_power_w=self._read_float(source.get(CONF_CHARGER_POWER_ENTITY)),
+            cumulative_energy_kwh=self._read_float(source[CONF_CHARGER_ENERGY_ENTITY]),
+            charging=self._read_bool(source.get(CONF_CHARGER_CHARGING_ENTITY)),
+            car_soc_pct=self._read_float(self.car_soc_entity) if use_soc else None,
+            grid_power_w=self._read_float(
+                self.grid_power_entity or source[CONF_P1_POWER_ENTITY]
+            ),
+            charger_current_limit_a=current_limit_a,
+        )
+        decision = self.controller.update(
+            snapshot,
+            mode=self.mode,
+            target_kwh=0.0 if use_soc else self.target_kwh,
+            target_soc_pct=self.target_soc if use_soc else 0.0,
+            grid_power_limit_w=self.grid_power_limit_w,
+            grid_over_delay_s=GRID_OVER_DELAY_S,
+            grid_recovery_s=GRID_RECOVERY_S,
+            manual_current_a=self.manual_current_a,
+            min_current_a=self.min_current_a,
+            start_delay_s=self.start_delay_s,
+            stop_delay_s=self.stop_delay_s,
+        )
+        data = SEMData(snapshot, decision, current_limit_a)
+
+        if self._last_written_current is None:
+            # Adopt the current setting on the first poll: no surprise writes.
+            self._last_written_current = current_limit_a
+        elif (
+            current_limit_a is not None
+            and self._can_write(data)
+            and abs(decision.desired_current_a - current_limit_a)
+            >= MIN_CURRENT_CHANGE_A
+        ):
+            await self.hass.services.async_call(
+                "number",
+                "set_value",
+                {
+                    "entity_id": source[CONF_CHARGER_CURRENT_LIMIT_ENTITY],
+                    "value": decision.desired_current_a,
+                },
+                blocking=True,
+            )
+            self._last_written_current = decision.desired_current_a
+
+        return data
+
+    def _save_options(self) -> None:
+        """Persist user controls in the config entry options."""
+        self.hass.config_entries.async_update_entry(
+            self.config_entry,
+            options={
+                **self.config_entry.options,
+                OPTION_MODE: self.mode,
+                OPTION_TARGET: self.target_kwh,
+                OPTION_TARGET_SOC: self.target_soc,
+                OPTION_GRID_POWER_LIMIT_W: self.grid_power_limit_w,
+                CONF_CAR_SOC_ENTITY: self.car_soc_entity or "",
+                CONF_GRID_POWER_ENTITY: self.grid_power_entity or "",
+                OPTION_MANUAL_CURRENT: self.manual_current_a,
+                OPTION_MIN_CURRENT: self.min_current_a,
+                OPTION_START_DELAY_S: self.start_delay_s,
+                OPTION_STOP_DELAY_S: self.stop_delay_s,
+            },
+        )
+
+    async def async_set_mode(self, mode: str) -> None:
+        """Change the charge mode."""
+        self.mode = mode
+        self._save_options()
+        await self.async_request_refresh()
+
+    async def async_set_target(self, value: float) -> None:
+        """Change the charge target in kWh."""
+        self.target_kwh = value
+        self._save_options()
+        await self.async_request_refresh()
+
+    async def async_set_target_soc(self, value: float) -> None:
+        """Change the EV battery SOC charge limit in percent."""
+        self.target_soc = min(100.0, max(0.0, value))
+        self._save_options()
+        await self.async_request_refresh()
+
+    async def async_set_grid_power_limit_w(self, value: float) -> None:
+        """Change the maximum allowed grid import in watts."""
+        self.grid_power_limit_w = min(MAX_GRID_POWER_LIMIT_W, max(0.0, value))
+        self._save_options()
+        await self.async_request_refresh()
+
+    async def async_set_manual_current(self, value: float) -> None:
+        """Change the current used in user-defined mode."""
+        self.manual_current_a = value
+        self._save_options()
+        await self.async_request_refresh()
+
+    async def async_set_min_current(self, value: float) -> None:
+        """Change the minimum current used in surplus mode."""
+        self.min_current_a = value
+        self._save_options()
+        await self.async_request_refresh()
+
+    async def async_set_start_delay(self, value: float) -> None:
+        """Change how long surplus must persist before charging starts."""
+        self.start_delay_s = max(0.0, value)
+        self._save_options()
+        await self.async_request_refresh()
+
+    async def async_set_stop_delay(self, value: float) -> None:
+        """Change how long charging continues after surplus disappears."""
+        self.stop_delay_s = max(0.0, value)
+        self._save_options()
+        await self.async_request_refresh()

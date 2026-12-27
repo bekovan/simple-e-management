@@ -1,0 +1,7 @@
+{
+  "name": "Simple Energy Management",
+  "content_in_root": false,
+  "hide_default_branch": true,
+  "homeassistant": "2026.11.0",
+  "render_readme": true
+}

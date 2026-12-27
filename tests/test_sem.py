@@ -1,0 +1,380 @@
+"""
+Tests for the vendorized Simple Energy Management logic.
+
+These use plain pytest and need no Home Assistant environment:
+
+    pip install pytest
+    pytest tests/test_sem.py -q
+"""
+
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "custom_components"))
+
+from simple_e_management.vendor.sem import (
+    ChargeController,
+    EnergySnapshot,
+    SurplusCalculator,
+)
+
+
+def test_surplus_is_negative_grid_power() -> None:
+    calculator = SurplusCalculator()
+    assert calculator.surplus_w(-1500.0) == 1500.0
+    assert calculator.surplus_w(500.0) == 0.0
+    assert calculator.surplus_w(None) is None
+
+
+def test_current_for_surplus_uses_three_phase_power() -> None:
+    calculator = SurplusCalculator(voltage_v=230.0, phases=3)
+    assert calculator.current_for_surplus(690.0) == 1.0
+    assert calculator.current_for_surplus(2070.0) == 3.0
+    assert calculator.current_for_surplus(-1.0) == 0.0
+    assert calculator.current_for_surplus(None) is None
+
+
+def test_single_phase_charger_uses_one_phase_power() -> None:
+    calculator = SurplusCalculator(phases=1)
+    assert calculator.current_for_surplus(230.0) == 1.0
+    assert calculator.current_for_surplus(690.0) == 3.0
+
+    args = {
+        "mode": "surplus",
+        "target_kwh": 0,
+        "manual_current_a": 6,
+        "min_current_a": 1,
+    }
+    snapshot = EnergySnapshot(p1_power_w=-690.0)
+    three_phase = ChargeController()
+    single_phase = ChargeController(phases=1)
+    assert three_phase.update(snapshot, **args).desired_current_a == 1.0
+    decision = single_phase.update(snapshot, **args)
+    assert decision.desired_current_a == 3.0
+    assert decision.reason == "surplus"
+
+
+def test_modes() -> None:
+    controller = ChargeController()
+    snapshot = EnergySnapshot(p1_power_w=-4140.0, cumulative_energy_kwh=100.0)
+
+    minimal = controller.update(
+        snapshot, mode="minimal", target_kwh=0, manual_current_a=10, min_current_a=6
+    )
+    assert minimal.desired_current_a == 6.0
+    assert minimal.reason == "minimal"
+
+    user = controller.update(
+        snapshot, mode="user", target_kwh=0, manual_current_a=12, min_current_a=6
+    )
+    assert user.desired_current_a == 12.0
+    assert user.reason == "user_defined"
+
+    off = controller.update(
+        snapshot, mode="off", target_kwh=0, manual_current_a=12, min_current_a=6
+    )
+    assert off.desired_current_a == 0.0
+
+    surplus = controller.update(
+        snapshot, mode="surplus", target_kwh=0, manual_current_a=12, min_current_a=6
+    )
+    assert surplus.desired_current_a == 6.0
+    assert surplus.reason == "surplus"
+
+
+def test_surplus_below_minimum_and_unavailable() -> None:
+    controller = ChargeController()
+    low = controller.update(
+        EnergySnapshot(p1_power_w=-100.0),
+        mode="surplus",
+        target_kwh=0,
+        manual_current_a=6,
+        min_current_a=6,
+    )
+    assert low.desired_current_a == 0.0
+    assert low.reason == "below_minimum"
+
+    missing = controller.update(
+        EnergySnapshot(),
+        mode="surplus",
+        target_kwh=0,
+        manual_current_a=6,
+        min_current_a=6,
+    )
+    assert missing.reason == "surplus_unavailable"
+
+
+def test_target_reached_latches_until_goal_changes() -> None:
+    controller = ChargeController()
+    args = {
+        "mode": "surplus",
+        "target_kwh": 5.0,
+        "manual_current_a": 6,
+        "min_current_a": 6,
+    }
+
+    start = controller.update(EnergySnapshot(cumulative_energy_kwh=100.0), **args)
+    assert start.session_energy_kwh == 0.0
+    assert not start.target_reached
+    assert start.desired_current_a == 0.0  # no P1 reading yet
+
+    middle = controller.update(
+        EnergySnapshot(p1_power_w=-4140.0, cumulative_energy_kwh=103.0), **args
+    )
+    assert middle.desired_current_a == 6.0
+
+    reached = controller.update(
+        EnergySnapshot(p1_power_w=-4140.0, cumulative_energy_kwh=105.2), **args
+    )
+    assert reached.target_reached is True
+    assert reached.desired_current_a == 0.0
+    assert reached.reason == "target_reached"
+
+    # The stop must survive later surplus readings and a charging stop.
+    still = controller.update(
+        EnergySnapshot(p1_power_w=-5000.0, cumulative_energy_kwh=105.2, charging=False),
+        **args,
+    )
+    assert still.desired_current_a == 0.0
+
+    # Changing the target starts a new goal with a fresh baseline.
+    new_args = {**args, "target_kwh": 10.0}
+    resumed = controller.update(
+        EnergySnapshot(p1_power_w=-5000.0, cumulative_energy_kwh=105.2), **new_args
+    )
+    assert not resumed.target_reached
+    assert resumed.desired_current_a == 7.2  # 5000 / 690 = 7.2464 A, rounded to 0.1 A
+    assert resumed.session_energy_kwh == 0.0
+
+
+def test_counter_reset_starts_new_window() -> None:
+    controller = ChargeController()
+    args = {
+        "mode": "user",
+        "target_kwh": 10.0,
+        "manual_current_a": 8,
+        "min_current_a": 6,
+    }
+    controller.update(EnergySnapshot(cumulative_energy_kwh=500.0), **args)
+    controller.update(EnergySnapshot(cumulative_energy_kwh=502.0), **args)
+    reset = controller.update(EnergySnapshot(cumulative_energy_kwh=0.5), **args)
+    assert reset.session_energy_kwh == 0.0
+    assert not reset.target_reached
+
+
+def test_soc_target_stops_charging_and_releases_on_change() -> None:
+    controller = ChargeController()
+    args = {
+        "mode": "surplus",
+        "target_kwh": 0,
+        "target_soc_pct": 80.0,
+        "manual_current_a": 6,
+        "min_current_a": 6,
+    }
+
+    charging = controller.update(
+        EnergySnapshot(p1_power_w=-4140.0, car_soc_pct=74.0), **args
+    )
+    assert not charging.target_reached
+    assert charging.desired_current_a == 6.0
+
+    reached = controller.update(
+        EnergySnapshot(p1_power_w=-4140.0, car_soc_pct=80.0), **args
+    )
+    assert reached.target_reached is True
+    assert reached.desired_current_a == 0.0
+    assert reached.reason == "soc_target_reached"
+
+    still = controller.update(
+        EnergySnapshot(p1_power_w=-5000.0, car_soc_pct=80.0), **args
+    )
+    assert still.desired_current_a == 0.0
+
+    new_args = {**args, "target_soc_pct": 90.0}
+    resumed = controller.update(
+        EnergySnapshot(p1_power_w=-5000.0, car_soc_pct=80.0), **new_args
+    )
+    assert not resumed.target_reached
+    assert resumed.desired_current_a == 7.2
+
+
+def test_soc_target_does_not_use_energy_or_missing_soc() -> None:
+    controller = ChargeController()
+    args = {
+        "mode": "minimal",
+        "target_kwh": 0,
+        "target_soc_pct": 85.0,
+        "manual_current_a": 6,
+        "min_current_a": 6,
+    }
+    energy_only = controller.update(
+        EnergySnapshot(cumulative_energy_kwh=100.0, car_soc_pct=60.0), **args
+    )
+    assert energy_only.desired_current_a == 6.0
+    assert not energy_only.target_reached
+
+    missing_soc = controller.update(
+        EnergySnapshot(cumulative_energy_kwh=120.0), **args
+    )
+    assert not missing_soc.target_reached
+    assert missing_soc.reason == "minimal"
+
+
+def test_grid_limit_waits_three_minutes_then_reduces_and_recovers() -> None:
+    controller = ChargeController()
+    args = {
+        "mode": "user",
+        "target_kwh": 0,
+        "manual_current_a": 16,
+        "min_current_a": 6,
+        "grid_power_limit_w": 2500.0,
+        "grid_over_delay_s": 180.0,
+        "grid_recovery_s": 120.0,
+    }
+
+    def step(now: float, grid_w: float):
+        return controller.update(
+            EnergySnapshot(
+                grid_power_w=grid_w, charger_current_limit_a=16.0
+            ),
+            **args,
+            now=now,
+        )
+
+    early = step(0.0, 3500.0)
+    assert early.desired_current_a == 16.0
+    assert early.reason == "user_defined"
+
+    waiting = step(179.0, 3500.0)
+    assert waiting.desired_current_a == 16.0
+    assert waiting.reason == "grid_limit_delay"
+
+    # Excess 1000 W / 690 W/A = 1.45 A -> rounded up to 1.5 A.
+    reduced = step(180.0, 3500.0)
+    assert reduced.desired_current_a == 14.5
+    assert reduced.reason == "grid_limit_active"
+
+    further = step(190.0, 3000.0)
+    assert further.desired_current_a == 13.5
+
+    held = step(200.0, 2400.0)
+    assert held.desired_current_a == 13.5
+    assert held.reason == "grid_limit_active"
+
+    # Below-limit for 2 minutes, but 100 W headroom is less than 0.5 A (345 W).
+    no_headroom = step(320.0, 2400.0)
+    assert no_headroom.desired_current_a == 13.5
+    assert no_headroom.reason == "grid_limit_recovery"
+
+    relaxed = step(330.0, 2000.0)
+    assert relaxed.desired_current_a == 14.0
+    assert relaxed.reason == "grid_limit_recovery"
+
+    for index, now in enumerate((340.0, 350.0, 360.0, 370.0), start=1):
+        resumed = step(now, 1000.0)
+        if index < 4:
+            assert resumed.reason == "grid_limit_recovery"
+        else:
+            assert resumed.desired_current_a == 16.0
+            assert resumed.reason == "user_defined"
+
+
+def test_grid_limit_delay_resets_when_import_drops_early() -> None:
+    controller = ChargeController()
+    args = {
+        "mode": "minimal",
+        "target_kwh": 0,
+        "manual_current_a": 6,
+        "min_current_a": 6,
+        "grid_power_limit_w": 2500.0,
+        "grid_over_delay_s": 180.0,
+    }
+    controller.update(
+        EnergySnapshot(grid_power_w=3500.0), **args, now=0.0
+    )
+    controller.update(
+        EnergySnapshot(grid_power_w=2000.0), **args, now=120.0
+    )
+    still_waiting = controller.update(
+        EnergySnapshot(grid_power_w=3500.0), **args, now=299.0
+    )
+    assert still_waiting.desired_current_a == 6.0
+    assert still_waiting.reason == "grid_limit_delay"
+
+    reduced = controller.update(
+        EnergySnapshot(grid_power_w=3500.0), **args, now=300.0
+    )
+    assert reduced.desired_current_a == 4.5
+    assert reduced.reason == "grid_limit_active"
+
+
+def test_grid_limit_can_stop_charging_and_holds_on_missing_sensor() -> None:
+    controller = ChargeController()
+    args = {
+        "mode": "user",
+        "target_kwh": 0,
+        "manual_current_a": 6,
+        "min_current_a": 6,
+        "grid_power_limit_w": 2500.0,
+        "grid_over_delay_s": 180.0,
+    }
+    controller.update(
+        EnergySnapshot(grid_power_w=6000.0, charger_current_limit_a=6.0),
+        **args,
+        now=0.0,
+    )
+    first = controller.update(
+        EnergySnapshot(grid_power_w=6000.0, charger_current_limit_a=6.0),
+        **args,
+        now=180.0,
+    )
+    assert first.desired_current_a == 0.5
+
+    stopped = controller.update(
+        EnergySnapshot(grid_power_w=6000.0, charger_current_limit_a=0.5),
+        **args,
+        now=190.0,
+    )
+    assert stopped.desired_current_a == 0.0
+    assert stopped.reason == "grid_limit_active"
+
+    missing = controller.update(EnergySnapshot(), **args, now=200.0)
+    assert missing.desired_current_a == 0.0
+    assert missing.reason == "grid_limit_active"
+
+
+def test_grid_limit_disabled_when_zero_or_grid_reading_missing() -> None:
+    controller = ChargeController()
+    args = {
+        "mode": "user",
+        "target_kwh": 0,
+        "manual_current_a": 16,
+        "min_current_a": 6,
+        "grid_over_delay_s": 180.0,
+    }
+    disabled = controller.update(
+        EnergySnapshot(grid_power_w=9000.0),
+        **args,
+        grid_power_limit_w=0.0,
+        now=200.0,
+    )
+    assert disabled.desired_current_a == 16.0
+    assert disabled.reason == "user_defined"
+
+    missing = controller.update(
+        EnergySnapshot(), **args, grid_power_limit_w=2500.0, now=200.0
+    )
+    assert missing.desired_current_a == 16.0
+    assert missing.reason == "user_defined"
+
+
+def test_current_is_clamped_to_maximum() -> None:
+    controller = ChargeController()
+    decision = controller.update(
+        EnergySnapshot(p1_power_w=-40000.0),
+        mode="surplus",
+        target_kwh=0,
+        manual_current_a=40,
+        min_current_a=40,
+    )
+    assert decision.desired_current_a == 32.0

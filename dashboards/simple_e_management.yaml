@@ -1,0 +1,74 @@
+views:
+  - title: "Energy management"
+    path: energy-management
+    icon: mdi:ev-station
+    badges:
+      - entity: sensor.simple_energy_management_status
+      - entity: binary_sensor.simple_energy_management_target_reached
+    cards:
+      - type: vertical-stack
+        cards:
+          - type: horizontal-stack
+            cards:
+              - type: gauge
+                name: "Surplus power"
+                entity: sensor.simple_energy_management_surplus_power
+                min: 0
+                max: 10000
+                needle: true
+                severity:
+                  green: 1500
+                  yellow: 500
+                  red: 0
+              - type: gauge
+                name: "Charge progress"
+                entity: sensor.simple_energy_management_charge_progress
+                min: 0
+                max: 100
+                needle: true
+                severity:
+                  green: 90
+                  yellow: 50
+                  red: 0
+
+          - type: entities
+            title: "Live power"
+            entities:
+              - entity: sensor.simple_energy_management_surplus_power
+              - entity: sensor.simple_energy_management_pv_power
+              - entity: sensor.simple_energy_management_charger_power
+              - entity: sensor.simple_energy_management_recommended_current
+              - entity: sensor.simple_energy_management_energy_added_this_session
+              - entity: sensor.simple_energy_management_charge_target
+
+          - type: history-graph
+            title: "Power flows"
+            hours_to_show: 12
+            refresh_interval: 60
+            entities:
+              - entity: sensor.simple_energy_management_surplus_power
+              - entity: sensor.simple_energy_management_pv_power
+              - entity: sensor.simple_energy_management_charger_power
+
+          - type: entities
+            title: "Charging control"
+            entities:
+              - entity: select.simple_energy_management_charge_mode
+              - entity: number.simple_energy_management_charge_to_add
+              - entity: number.simple_energy_management_charge_to_soc
+              - entity: number.simple_energy_management_user_defined_current
+              - entity: number.simple_energy_management_minimum_current
+
+          - type: entities
+            title: "Grid import limit"
+            entities:
+              - entity: number.simple_energy_management_grid_power_limit
+
+          - type: markdown
+            content: >-
+              Set **Charge to add** (kWh) first. The charger is stopped with 0 A
+              when that amount has been added in the current session. Change the
+              target or the mode to start a new charging goal.
+              **Grid power limit** (W, 0 = disabled) caps grid import. If import
+              stays above the limit for 3 minutes, the charger current is reduced
+              gradually until import is at or below the limit.

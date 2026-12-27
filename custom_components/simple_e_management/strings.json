@@ -1,0 +1,113 @@
+{
+  "config": {
+    "abort": {
+      "already_configured": "This configuration has already been added."
+    },
+    "error": {
+      "invalid_source_entity": "Select an existing entity of the expected type.",
+      "duplicate_source_entity": "Each source role must use a different entity."
+    },
+    "step": {
+      "user": {
+        "title": "Simple Energy Management",
+        "description": "Select the source entities from ABB Terra Charger, Huawei SUN2000, the HomeWizard P1 meter and optionally the EV battery and grid power meter. A car battery SOC sensor replaces the kWh charge target with an SOC charging limit; a grid power sensor enables the grid import limit.",
+        "data": {
+          "p1_power_entity": "P1 meter net power sensor (negative = export)",
+          "charger_energy_entity": "Charger cumulative energy sensor",
+          "charger_current_limit_entity": "Charger charging current limit number",
+          "phases": "Charger phases (1 for a single-phase charger, 3 for three-phase)",
+          "inverter_power_entity": "Huawei inverter PV power sensor (optional)",
+          "charger_power_entity": "Charger power sensor (optional)",
+          "charger_charging_entity": "Charger charging binary sensor (optional)",
+          "car_soc_entity": "EV battery SOC sensor (optional)",
+          "grid_power_entity": "Grid power sensor (optional, positive = import)"
+        },
+        "data_description": {
+          "p1_power_entity": "Net power from the P1 meter; negative values mean export to the grid.",
+          "charger_energy_entity": "Cumulative energy delivered by the charger, used to track the charge target.",
+          "charger_current_limit_entity": "Charging current limit number that this integration controls.",
+          "phases": "Set to 1 for a single-phase charger, or 3 for a three-phase charger.",
+          "inverter_power_entity": "Optional PV power sensor; adds a PV power overview sensor.",
+          "charger_power_entity": "Optional charger power sensor; adds a charger power overview sensor.",
+          "charger_charging_entity": "Optional charging indicator; adds a charging active binary sensor.",
+          "car_soc_entity": "Battery state-of-charge sensor (%) of the car; when set, SOC replaces the kWh charge target.",
+          "grid_power_entity": "Grid meter power sensor (W, positive = import); used by the Grid power limit."
+        }
+      }
+    },
+    "options": {
+      "error": {
+        "invalid_source_entity": "Select an existing entity of the expected type."
+      },
+      "step": {
+        "init": {
+          "title": "Simple Energy Management options",
+          "description": "Select the optional EV battery SOC and grid power sensors. Clear a field to disable that feature.",
+          "data": {
+            "car_soc_entity": "EV battery SOC sensor (optional)",
+            "grid_power_entity": "Grid power sensor (optional, positive = import)"
+          },
+          "data_description": {
+            "car_soc_entity": "Battery state-of-charge sensor (%) of the car; leave empty to use the kWh charge target instead.",
+            "grid_power_entity": "Grid meter power sensor (W, positive = import); leave empty to fall back to the P1 power sensor."
+          }
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "surplus_power": { "name": "Surplus power" },
+      "session_energy": { "name": "Energy added this session" },
+      "charge_target": { "name": "Charge target" },
+      "charge_progress": { "name": "Charge progress" },
+      "recommended_current": { "name": "Recommended current" },
+      "pv_power": { "name": "PV power" },
+      "charger_power": { "name": "Charger power" },
+      "car_soc": { "name": "Car battery SOC" },
+      "status": {
+        "name": "Status",
+        "state": {
+          "off": "Off",
+          "surplus": "Charging on surplus",
+          "below_minimum": "Surplus below minimum current",
+          "surplus_unavailable": "Surplus unavailable",
+          "surplus_start_delay": "Waiting for surplus before starting",
+          "surplus_stop_delay": "Surplus gone, holding current before stop",
+          "minimal": "Charging at minimum current",
+          "user_defined": "Charging at user-defined current",
+          "target_reached": "Charge target reached",
+          "soc_target_reached": "EV battery SOC limit reached",
+          "grid_limit_delay": "Grid import over limit, waiting before reducing",
+          "grid_limit_active": "Reducing charging to respect grid power limit",
+          "grid_limit_recovery": "Gradually restoring charging current",
+          "unknown_mode": "Unknown mode"
+        }
+      }
+    },
+    "number": {
+      "charge_target_input": { "name": "Charge to add" },
+      "target_soc_input": { "name": "Charge to SOC" },
+      "grid_power_limit": { "name": "Grid power limit" },
+      "manual_current": { "name": "User-defined current" },
+      "minimum_current": { "name": "Minimum current" },
+      "surplus_start_delay": { "name": "Surplus start delay" },
+      "surplus_stop_delay": { "name": "Surplus stop delay" }
+    },
+    "select": {
+      "charge_mode": {
+        "name": "Charge mode",
+        "state": {
+          "off": "Off",
+          "surplus": "Charge based on energy surplus",
+          "minimal": "Charge with the minimal current",
+          "user": "Charge with a user-defined current"
+        }
+      }
+    },
+    "binary_sensor": {
+      "target_reached": { "name": "Target reached" },
+      "charging_active": { "name": "Charging active" }
+    }
+  }
+}

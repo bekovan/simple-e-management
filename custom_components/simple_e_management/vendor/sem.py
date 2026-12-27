@@ -1,0 +1,362 @@
+"""
+Energy management logic for Simple Energy Management.
+
+This module is the vendorized "device library" of the integration. It has no
+Home Assistant imports and depends only on the Python standard library, so it
+can be lifted into a standalone package unchanged and can be tested directly
+by ``tests/test_sem.py`` without a Home Assistant environment.
+"""
+
+from dataclasses import dataclass
+import math
+import time
+
+
+@dataclass(frozen=True)
+class EnergySnapshot:
+    """Latest readings used by the controller. Every value is optional."""
+
+    p1_power_w: float | None = None
+    pv_power_w: float | None = None
+    charger_power_w: float | None = None
+    cumulative_energy_kwh: float | None = None
+    charging: bool | None = None
+    car_soc_pct: float | None = None
+    grid_power_w: float | None = None
+    """Power imported from the grid (positive = import, negative = export)."""
+
+    charger_current_limit_a: float | None = None
+    """Current limit currently set on the charger."""
+
+
+@dataclass(frozen=True)
+class ChargeDecision:
+    """Result of one controller evaluation."""
+
+    desired_current_a: float
+    """Charging current limit the charger should be set to."""
+
+    surplus_w: float | None
+    """Exported power as a positive value, or None when unavailable."""
+
+    session_energy_kwh: float | None
+    """Energy added since the current target was set, or None."""
+
+    target_reached: bool
+    """Whether the configured charge target has been reached."""
+
+    reason: str
+    """Machine readable reason for the decision (also used as a status sensor)."""
+
+
+class SurplusCalculator:
+    """Convert grid meter readings into an available charging current."""
+
+    def __init__(self, voltage_v: float = 230.0, phases: int = 3) -> None:
+        """Initialize with the mains voltage and number of phases."""
+        self.voltage_v = voltage_v
+        self.phases = phases
+
+    @property
+    def watts_per_ampere(self) -> float:
+        """Power drawn by charging one additional ampere on all phases."""
+        return self.voltage_v * self.phases
+
+    def surplus_w(self, p1_power_w: float | None) -> float | None:
+        """Return export as positive power; import is reported as zero surplus."""
+        if p1_power_w is None:
+            return None
+        return max(0.0, -p1_power_w)
+
+    def current_for_surplus(self, surplus_w: float | None) -> float | None:
+        """Convert surplus power into a three-phase charging current."""
+        if surplus_w is None:
+            return None
+        return max(0.0, surplus_w / self.watts_per_ampere)
+
+
+class ChargeController:
+    """Decide the charger current limit from mode, surplus and charge target."""
+
+    def __init__(
+        self,
+        *,
+        max_current_a: float = 32.0,
+        idle_power_threshold_w: float = 50.0,
+        voltage_v: float = 230.0,
+        phases: int = 3,
+    ) -> None:
+        """Initialize the controller with hardware limits."""
+        self.max_current_a = max_current_a
+        self.surplus = SurplusCalculator(voltage_v=voltage_v, phases=phases)
+        self._idle_power_threshold_w = idle_power_threshold_w
+        self._baseline_kwh: float | None = None
+        self._target_reached = False
+        self._soc_target_reached = False
+        self._last_mode: str | None = None
+        self._last_target_kwh: float | None = None
+        self._last_target_soc_pct: float | None = None
+        self._was_charging: bool | None = None
+        self._surplus_ok_since: float | None = None
+        self._surplus_lost_since: float | None = None
+        self._last_surplus_current_a: float = 0.0
+        self._grid_over_since: float | None = None
+        self._grid_under_since: float | None = None
+        self._grid_cap_a: float | None = None
+        self._last_grid_limit_w: float | None = None
+        self._grid_step_a = 0.5
+
+    def _clear_surplus_timers(self) -> None:
+        """Forget surplus transition timestamps and any held charging current."""
+        self._surplus_ok_since = None
+        self._surplus_lost_since = None
+        self._last_surplus_current_a = 0.0
+
+    def _clear_grid_timers(self) -> None:
+        """Forget grid import limiter state and any active current cap."""
+        self._grid_over_since = None
+        self._grid_under_since = None
+        self._grid_cap_a = None
+
+    def reset(self) -> None:
+        """Forget all session state, for example when reconfiguring."""
+        self._baseline_kwh = None
+        self._target_reached = False
+        self._soc_target_reached = False
+        self._last_mode = None
+        self._last_target_kwh = None
+        self._last_target_soc_pct = None
+        self._last_grid_limit_w = None
+        self._was_charging = None
+        self._clear_surplus_timers()
+        self._clear_grid_timers()
+
+    def _charging_state(self, snapshot: EnergySnapshot) -> bool | None:
+        """Prefer an explicit charging sensor, then fall back to charger power."""
+        if snapshot.charging is not None:
+            return snapshot.charging
+        if snapshot.charger_power_w is not None:
+            return snapshot.charger_power_w > self._idle_power_threshold_w
+        return None
+
+    def _session_energy(self, snapshot: EnergySnapshot) -> float | None:
+        """Return energy added since the baseline was taken."""
+        cumulative = snapshot.cumulative_energy_kwh
+        if cumulative is None:
+            return None
+        if self._baseline_kwh is None:
+            self._baseline_kwh = cumulative
+        delta = cumulative - self._baseline_kwh
+        if delta < 0:
+            # A cumulative counter reset starts a fresh tracking window.
+            self._baseline_kwh = cumulative
+            return 0.0
+        return delta
+
+    def _apply_grid_limit(
+        self,
+        *,
+        snapshot: EnergySnapshot,
+        desired: float,
+        reason: str,
+        limit_w: float,
+        over_delay_s: float,
+        recovery_s: float,
+        now: float,
+    ) -> tuple[float, str]:
+        """Cap the charger current when grid import stays above the limit."""
+        if limit_w <= 0 or desired <= 0:
+            self._clear_grid_timers()
+            return desired, reason
+
+        imported = snapshot.grid_power_w
+        if imported is None:
+            if self._grid_cap_a is None:
+                return desired, reason
+            return min(desired, self._grid_cap_a), "grid_limit_active"
+
+        step_a = self._grid_step_a
+        watts_per_a = self.surplus.watts_per_ampere
+
+        if imported > limit_w:
+            self._grid_under_since = None
+            if self._grid_over_since is None:
+                self._grid_over_since = now
+            if now - self._grid_over_since < over_delay_s:
+                if self._grid_cap_a is not None:
+                    return min(desired, self._grid_cap_a), "grid_limit_delay"
+                return desired, "grid_limit_delay"
+
+            excess_w = imported - limit_w
+            reference_a = (
+                self._grid_cap_a
+                if self._grid_cap_a is not None
+                else max(desired, snapshot.charger_current_limit_a or 0.0)
+            )
+            reduction_a = math.ceil(excess_w / watts_per_a / step_a) * step_a
+            cap_a = max(0.0, (reference_a - reduction_a) // step_a * step_a)
+            if cap_a >= reference_a:
+                cap_a = max(0.0, reference_a - step_a)
+            self._grid_cap_a = cap_a
+            return min(desired, cap_a), "grid_limit_active"
+
+        self._grid_over_since = None
+        if self._grid_cap_a is None:
+            return desired, reason
+
+        if self._grid_under_since is None:
+            self._grid_under_since = now
+        if now - self._grid_under_since < recovery_s:
+            return min(desired, self._grid_cap_a), "grid_limit_active"
+
+        # Relax only while the measured import leaves headroom below the limit.
+        headroom_a = (limit_w - imported) / watts_per_a
+        increase_a = min(1, int(max(0.0, headroom_a) // step_a)) * step_a
+        if increase_a > 0:
+            self._grid_cap_a += increase_a
+            self._grid_under_since = now
+            if self._grid_cap_a >= desired or self._grid_cap_a >= self.max_current_a:
+                self._clear_grid_timers()
+                return desired, reason
+        return min(desired, self._grid_cap_a), "grid_limit_recovery"
+
+    def update(
+        self,
+        snapshot: EnergySnapshot,
+        *,
+        mode: str,
+        target_kwh: float,
+        manual_current_a: float,
+        target_soc_pct: float = 0.0,
+        grid_power_limit_w: float = 0.0,
+        grid_over_delay_s: float = 180.0,
+        grid_recovery_s: float = 120.0,
+        min_current_a: float,
+        start_delay_s: float = 0.0,
+        stop_delay_s: float = 0.0,
+        now: float | None = None,
+    ) -> ChargeDecision:
+        """Evaluate the inputs and return the desired charger current limit."""
+        now = time.monotonic() if now is None else now
+        start_delay_s = max(0.0, start_delay_s)
+        stop_delay_s = max(0.0, stop_delay_s)
+
+        # Changing the goal starts a new tracking window and releases the latch.
+        if (
+            mode != self._last_mode
+            or target_kwh != self._last_target_kwh
+            or target_soc_pct != self._last_target_soc_pct
+        ):
+            self._baseline_kwh = None
+            self._target_reached = False
+            self._soc_target_reached = False
+            self._last_mode = mode
+            self._last_target_kwh = target_kwh
+            self._last_target_soc_pct = target_soc_pct
+            self._clear_surplus_timers()
+
+        grid_limit = max(0.0, grid_power_limit_w)
+        if grid_limit != self._last_grid_limit_w:
+            self._last_grid_limit_w = grid_limit
+            self._clear_grid_timers()
+
+        charging = self._charging_state(snapshot)
+        if charging is True and self._was_charging is False:
+            # Give a newly started session its own baseline.
+            self._baseline_kwh = None
+        self._was_charging = charging
+
+        session_energy = self._session_energy(snapshot)
+        target = max(0.0, target_kwh)
+        if target > 0 and session_energy is not None and session_energy >= target:
+            self._target_reached = True
+
+        soc_target = min(100.0, max(0.0, target_soc_pct))
+        if (
+            soc_target > 0
+            and snapshot.car_soc_pct is not None
+            and snapshot.car_soc_pct >= soc_target
+        ):
+            self._soc_target_reached = True
+
+        surplus = self.surplus.surplus_w(snapshot.p1_power_w)
+        minimum = min(max(0.0, min_current_a), self.max_current_a)
+        manual = min(max(0.0, manual_current_a), self.max_current_a)
+
+        if self._soc_target_reached:
+            self._clear_surplus_timers()
+            desired, reason = 0.0, "soc_target_reached"
+        elif self._target_reached:
+            self._clear_surplus_timers()
+            desired, reason = 0.0, "target_reached"
+        elif mode == "off":
+            self._clear_surplus_timers()
+            desired, reason = 0.0, "off"
+        elif mode == "minimal":
+            self._clear_surplus_timers()
+            desired, reason = minimum, "minimal"
+        elif mode == "user":
+            self._clear_surplus_timers()
+            desired, reason = manual, "user_defined"
+        elif mode == "surplus":
+            current = self.surplus.current_for_surplus(surplus)
+            if current is None:
+                base_reason = "surplus_unavailable"
+            elif current < minimum:
+                base_reason = "below_minimum"
+            else:
+                base_reason = None
+
+            if base_reason is not None:
+                if stop_delay_s > 0 and self._last_surplus_current_a > 0:
+                    if self._surplus_lost_since is None:
+                        self._surplus_lost_since = now
+                    if now - self._surplus_lost_since < stop_delay_s:
+                        desired = self._last_surplus_current_a
+                        reason = "surplus_stop_delay"
+                    else:
+                        desired, reason = 0.0, base_reason
+                        self._clear_surplus_timers()
+                else:
+                    desired, reason = 0.0, base_reason
+                    self._surplus_ok_since = None
+                    self._surplus_lost_since = None
+            else:
+                target_current = round(min(current, self.max_current_a), 1)
+                if self._last_surplus_current_a > 0:
+                    # Surplus returned before the stop delay ended: keep charging.
+                    desired, reason = target_current, "surplus"
+                elif start_delay_s > 0:
+                    if self._surplus_ok_since is None:
+                        self._surplus_ok_since = now
+                    if now - self._surplus_ok_since < start_delay_s:
+                        desired, reason = 0.0, "surplus_start_delay"
+                    else:
+                        desired, reason = target_current, "surplus"
+                else:
+                    desired, reason = target_current, "surplus"
+                if reason == "surplus":
+                    self._last_surplus_current_a = desired
+                    self._surplus_ok_since = None
+                    self._surplus_lost_since = None
+        else:
+            self._clear_surplus_timers()
+            desired, reason = 0.0, "unknown_mode"
+
+        desired, reason = self._apply_grid_limit(
+            snapshot=snapshot,
+            desired=desired,
+            reason=reason,
+            limit_w=grid_limit,
+            over_delay_s=max(0.0, grid_over_delay_s),
+            recovery_s=max(0.0, grid_recovery_s),
+            now=now,
+        )
+
+        return ChargeDecision(
+            desired_current_a=round(min(max(0.0, desired), self.max_current_a), 1),
+            surplus_w=surplus,
+            session_energy_kwh=session_energy,
+            target_reached=self._target_reached or self._soc_target_reached,
+            reason=reason,
+        )
