@@ -165,60 +165,69 @@ class ChargeController:
         now: float,
     ) -> tuple[float, str]:
         """Cap the charger current when grid import stays above the limit."""
-        if limit_w <= 0 or desired <= 0:
-            self._clear_grid_timers()
-            return desired, reason
-
-        imported = snapshot.grid_power_w
-        if imported is None:
-            if self._grid_cap_a is None:
-                return desired, reason
-            return min(desired, self._grid_cap_a), "grid_limit_active"
-
         step_a = self._grid_step_a
         watts_per_a = self.surplus.watts_per_ampere
+        imported = snapshot.grid_power_w
+        capped_a, result_reason = desired, reason
 
-        if imported > limit_w:
+        if limit_w <= 0 or desired <= 0:
+            self._clear_grid_timers()
+        elif imported is None:
+            if self._grid_cap_a is not None:
+                capped_a, result_reason = (
+                    min(desired, self._grid_cap_a),
+                    "grid_limit_active",
+                )
+        elif imported > limit_w:
             self._grid_under_since = None
             if self._grid_over_since is None:
                 self._grid_over_since = now
             if now - self._grid_over_since < over_delay_s:
+                result_reason = "grid_limit_delay"
                 if self._grid_cap_a is not None:
-                    return min(desired, self._grid_cap_a), "grid_limit_delay"
-                return desired, "grid_limit_delay"
+                    capped_a = min(desired, self._grid_cap_a)
+            else:
+                excess_w = imported - limit_w
+                reference_a = (
+                    self._grid_cap_a
+                    if self._grid_cap_a is not None
+                    else max(desired, snapshot.charger_current_limit_a or 0.0)
+                )
+                reduction_a = math.ceil(excess_w / watts_per_a / step_a) * step_a
+                cap_a = max(0.0, (reference_a - reduction_a) // step_a * step_a)
+                if cap_a >= reference_a:
+                    cap_a = max(0.0, reference_a - step_a)
+                self._grid_cap_a = cap_a
+                capped_a, result_reason = min(desired, cap_a), "grid_limit_active"
+        else:
+            self._grid_over_since = None
+            if self._grid_cap_a is not None:
+                if self._grid_under_since is None:
+                    self._grid_under_since = now
+                if now - self._grid_under_since < recovery_s:
+                    capped_a, result_reason = (
+                        min(desired, self._grid_cap_a),
+                        "grid_limit_active",
+                    )
+                else:
+                    # Relax only while measured import leaves headroom.
+                    headroom_a = (limit_w - imported) / watts_per_a
+                    increase_a = min(1, int(max(0.0, headroom_a) // step_a)) * step_a
+                    if increase_a > 0:
+                        self._grid_cap_a += increase_a
+                        self._grid_under_since = now
+                        if (
+                            self._grid_cap_a >= desired
+                            or self._grid_cap_a >= self.max_current_a
+                        ):
+                            self._clear_grid_timers()
+                            return desired, reason
+                    capped_a, result_reason = (
+                        min(desired, self._grid_cap_a),
+                        "grid_limit_recovery",
+                    )
 
-            excess_w = imported - limit_w
-            reference_a = (
-                self._grid_cap_a
-                if self._grid_cap_a is not None
-                else max(desired, snapshot.charger_current_limit_a or 0.0)
-            )
-            reduction_a = math.ceil(excess_w / watts_per_a / step_a) * step_a
-            cap_a = max(0.0, (reference_a - reduction_a) // step_a * step_a)
-            if cap_a >= reference_a:
-                cap_a = max(0.0, reference_a - step_a)
-            self._grid_cap_a = cap_a
-            return min(desired, cap_a), "grid_limit_active"
-
-        self._grid_over_since = None
-        if self._grid_cap_a is None:
-            return desired, reason
-
-        if self._grid_under_since is None:
-            self._grid_under_since = now
-        if now - self._grid_under_since < recovery_s:
-            return min(desired, self._grid_cap_a), "grid_limit_active"
-
-        # Relax only while the measured import leaves headroom below the limit.
-        headroom_a = (limit_w - imported) / watts_per_a
-        increase_a = min(1, int(max(0.0, headroom_a) // step_a)) * step_a
-        if increase_a > 0:
-            self._grid_cap_a += increase_a
-            self._grid_under_since = now
-            if self._grid_cap_a >= desired or self._grid_cap_a >= self.max_current_a:
-                self._clear_grid_timers()
-                return desired, reason
-        return min(desired, self._grid_cap_a), "grid_limit_recovery"
+        return capped_a, result_reason
 
     def update(
         self,

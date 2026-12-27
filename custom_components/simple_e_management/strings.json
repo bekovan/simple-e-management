@@ -34,23 +34,23 @@
           "grid_power_entity": "Grid meter power sensor (W, positive = import); used by the Grid power limit."
         }
       }
+    }
+  },
+  "options": {
+    "error": {
+      "invalid_source_entity": "Select an existing entity of the expected type."
     },
-    "options": {
-      "error": {
-        "invalid_source_entity": "Select an existing entity of the expected type."
-      },
-      "step": {
-        "init": {
-          "title": "Simple Energy Management options",
-          "description": "Select the optional EV battery SOC and grid power sensors. Clear a field to disable that feature.",
-          "data": {
-            "car_soc_entity": "EV battery SOC sensor (optional)",
-            "grid_power_entity": "Grid power sensor (optional, positive = import)"
-          },
-          "data_description": {
-            "car_soc_entity": "Battery state-of-charge sensor (%) of the car; leave empty to use the kWh charge target instead.",
-            "grid_power_entity": "Grid meter power sensor (W, positive = import); leave empty to fall back to the P1 power sensor."
-          }
+    "step": {
+      "init": {
+        "title": "Simple Energy Management options",
+        "description": "Select the optional EV battery SOC and grid power sensors. Clear a field to disable that feature.",
+        "data": {
+          "car_soc_entity": "EV battery SOC sensor (optional)",
+          "grid_power_entity": "Grid power sensor (optional, positive = import)"
+        },
+        "data_description": {
+          "car_soc_entity": "Battery state-of-charge sensor (%) of the car; leave empty to use the kWh charge target instead.",
+          "grid_power_entity": "Grid meter power sensor (W, positive = import); leave empty to fall back to the P1 power sensor."
         }
       }
     }
