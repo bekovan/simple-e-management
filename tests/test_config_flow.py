@@ -177,7 +177,10 @@ async def test_options_flow_sets_grid_power_and_preserves_options(
     await hass.services.async_call(
         "number",
         "set_value",
-        {"entity_id": "number.simple_energy_management_grid_power_limit", "value": 2500},
+        {
+            "entity_id": "number.simple_energy_management_grid_power_limit",
+            "value": 2500,
+        },
         blocking=True,
     )
     assert entry.runtime_data.grid_power_limit_w == 2500.0

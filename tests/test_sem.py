@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "custom_components"
 
 from simple_e_management.vendor.sem import (
     ChargeController,
+    ChargeDecision,
     EnergySnapshot,
     SurplusCalculator,
 )
@@ -232,7 +233,7 @@ def test_grid_limit_waits_three_minutes_then_reduces_and_recovers() -> None:
         "grid_recovery_s": 120.0,
     }
 
-    def step(now: float, grid_w: float):
+    def step(now: float, grid_w: float) -> ChargeDecision:
         return controller.update(
             EnergySnapshot(
                 grid_power_w=grid_w, charger_current_limit_a=16.0
