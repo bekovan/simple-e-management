@@ -1,5 +1,7 @@
 # Simple Energy Management
 
+<img src="logo.png" alt="Simple Energy Management logo" width="128">
+
 [![Validate](https://github.com/bekovan/simple_e_management/actions/workflows/validate.yaml/badge.svg)](https://github.com/bekovan/simple_e_management/actions/workflows/validate.yaml)
 [![Lint](https://github.com/bekovan/simple_e_management/actions/workflows/lint.yml/badge.svg)](https://github.com/bekovan/simple_e_management/actions/workflows/lint.yml)
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://github.com/hacs/integration)
