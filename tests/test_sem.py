@@ -214,9 +214,7 @@ def test_soc_target_does_not_use_energy_or_missing_soc() -> None:
     assert energy_only.desired_current_a == 6.0
     assert not energy_only.target_reached
 
-    missing_soc = controller.update(
-        EnergySnapshot(cumulative_energy_kwh=120.0), **args
-    )
+    missing_soc = controller.update(EnergySnapshot(cumulative_energy_kwh=120.0), **args)
     assert not missing_soc.target_reached
     assert missing_soc.reason == "minimal"
 
@@ -235,9 +233,7 @@ def test_grid_limit_waits_three_minutes_then_reduces_and_recovers() -> None:
 
     def step(now: float, grid_w: float) -> ChargeDecision:
         return controller.update(
-            EnergySnapshot(
-                grid_power_w=grid_w, charger_current_limit_a=16.0
-            ),
+            EnergySnapshot(grid_power_w=grid_w, charger_current_limit_a=16.0),
             **args,
             now=now,
         )
@@ -290,21 +286,15 @@ def test_grid_limit_delay_resets_when_import_drops_early() -> None:
         "grid_power_limit_w": 2500.0,
         "grid_over_delay_s": 180.0,
     }
-    controller.update(
-        EnergySnapshot(grid_power_w=3500.0), **args, now=0.0
-    )
-    controller.update(
-        EnergySnapshot(grid_power_w=2000.0), **args, now=120.0
-    )
+    controller.update(EnergySnapshot(grid_power_w=3500.0), **args, now=0.0)
+    controller.update(EnergySnapshot(grid_power_w=2000.0), **args, now=120.0)
     still_waiting = controller.update(
         EnergySnapshot(grid_power_w=3500.0), **args, now=299.0
     )
     assert still_waiting.desired_current_a == 6.0
     assert still_waiting.reason == "grid_limit_delay"
 
-    reduced = controller.update(
-        EnergySnapshot(grid_power_w=3500.0), **args, now=300.0
-    )
+    reduced = controller.update(EnergySnapshot(grid_power_w=3500.0), **args, now=300.0)
     assert reduced.desired_current_a == 4.5
     assert reduced.reason == "grid_limit_active"
 
