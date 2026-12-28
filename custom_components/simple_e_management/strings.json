@@ -59,6 +59,8 @@
     "sensor": {
       "surplus_power": { "name": "Surplus power" },
       "session_energy": { "name": "Energy added this session" },
+      "energy_charged_this_month": { "name": "Energy charged this month" },
+      "energy_charged_last_month": { "name": "Energy charged last month" },
       "charge_target": { "name": "Charge target" },
       "charge_progress": { "name": "Charge progress" },
       "recommended_current": { "name": "Recommended current" },

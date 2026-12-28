@@ -7,9 +7,14 @@ can be lifted into a standalone package unchanged and can be tested directly
 by ``tests/test_sem.py`` without a Home Assistant environment.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 import math
 import time
+from typing import Any
+
+MONTHS_PER_YEAR = 12
 
 
 @dataclass(frozen=True)
@@ -47,6 +52,89 @@ class ChargeDecision:
 
     reason: str
     """Machine readable reason for the decision (also used as a status sensor)."""
+
+
+@dataclass
+class MonthlyEnergyMeter:
+    """
+    Accumulate cumulative charger energy into local calendar months.
+
+    Positive increases of the source counter add to the current month. Counter
+    drops and missing readings never subtract energy. On a month change the
+    previous month's total becomes ``last_month_kwh`` and ``this_month_kwh``
+    restarts from zero (and ``last_month_kwh`` becomes 0.0 when one or more
+    whole months were skipped).
+    """
+
+    year: int | None = None
+    month: int | None = None
+    this_month_kwh: float = 0.0
+    last_month_kwh: float = 0.0
+    last_source_kwh: float | None = None
+
+    def update(self, source_kwh: float | None, now: datetime) -> None:
+        """Update totals from a cumulative kWh reading and local datetime."""
+        if self.year is None or self.month is None:
+            self.year = now.year
+            self.month = now.month
+        elif (self.year, self.month) != (now.year, now.month):
+            self._roll_month(now.year, now.month)
+
+        if source_kwh is None or not math.isfinite(source_kwh):
+            return
+
+        if self.last_source_kwh is not None and source_kwh > self.last_source_kwh:
+            self.this_month_kwh += source_kwh - self.last_source_kwh
+        self.last_source_kwh = source_kwh
+
+    def _roll_month(self, year: int, month: int) -> None:
+        """Carry the finished month into last month on a month change."""
+        current_year = self.year if self.year is not None else year
+        current_month = self.month if self.month is not None else month
+        months_passed = (year - current_year) * MONTHS_PER_YEAR + (
+            month - current_month
+        )
+        self.last_month_kwh = self.this_month_kwh if months_passed == 1 else 0.0
+        self.this_month_kwh = 0.0
+        self.year = year
+        self.month = month
+        if months_passed != 1:
+            # Energy used across a multi-month outage or clock jump cannot be
+            # attributed to one month; restart from a fresh baseline.
+            self.last_source_kwh = None
+
+    def as_dict(self) -> dict[str, float | int | None]:
+        """Return JSON-serializable state for restore on restart."""
+        return {
+            "year": self.year,
+            "month": self.month,
+            "this_month_kwh": round(self.this_month_kwh, 6),
+            "last_month_kwh": round(self.last_month_kwh, 6),
+            "last_source_kwh": self.last_source_kwh,
+        }
+
+    def restore(self, data: Mapping[str, Any]) -> None:
+        """Restore a state produced by as_dict, ignoring invalid values."""
+        try:
+            year = data.get("year")
+            month = data.get("month")
+            restored_year = int(year) if year is not None else None
+            restored_month = int(month) if month is not None else None
+            this_kwh = float(data.get("this_month_kwh") or 0.0)
+            last_kwh = float(data.get("last_month_kwh") or 0.0)
+            source = data.get("last_source_kwh")
+            source_kwh = float(source) if source is not None else None
+        except TypeError, ValueError:
+            return
+        if not (math.isfinite(this_kwh) and math.isfinite(last_kwh)):
+            return
+        self.year = restored_year
+        self.month = restored_month
+        self.this_month_kwh = max(0.0, this_kwh)
+        self.last_month_kwh = max(0.0, last_kwh)
+        self.last_source_kwh = (
+            source_kwh if source_kwh is not None and math.isfinite(source_kwh) else None
+        )
 
 
 class SurplusCalculator:

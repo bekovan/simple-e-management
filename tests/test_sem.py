@@ -7,6 +7,7 @@ These use plain pytest and need no Home Assistant environment:
     pytest tests/test_sem.py -q
 """
 
+from datetime import UTC, datetime
 from pathlib import Path
 import sys
 
@@ -16,6 +17,7 @@ from simple_e_management.vendor.sem import (
     ChargeController,
     ChargeDecision,
     EnergySnapshot,
+    MonthlyEnergyMeter,
     SurplusCalculator,
 )
 
@@ -369,3 +371,89 @@ def test_current_is_clamped_to_maximum() -> None:
         min_current_a=40,
     )
     assert decision.desired_current_a == 32.0
+
+
+def test_monthly_meter_starts_at_zero_and_accumulates_positive_deltas() -> None:
+    meter = MonthlyEnergyMeter()
+    now = datetime(2026, 12, 28, 10, 0, tzinfo=UTC)
+
+    meter.update(100.0, now)
+    assert meter.year == 2026
+    assert meter.month == 12
+    assert meter.this_month_kwh == 0.0
+    assert meter.last_month_kwh == 0.0
+
+    meter.update(102.5, now)
+    meter.update(105.0, now)
+    assert meter.this_month_kwh == 5.0
+
+
+def test_monthly_meter_ignores_missing_and_invalid_readings() -> None:
+    meter = MonthlyEnergyMeter()
+    now = datetime(2026, 12, 28, 10, 0, tzinfo=UTC)
+
+    meter.update(10.0, now)
+    meter.update(None, now)
+    meter.update(float("nan"), now)
+    meter.update(float("inf"), now)
+    assert meter.this_month_kwh == 0.0
+
+    # Energy delivered while the source was unreadable is still counted later.
+    meter.update(13.5, now)
+    assert meter.this_month_kwh == 3.5
+
+
+def test_monthly_meter_ignores_counter_resets_and_rebaselines() -> None:
+    meter = MonthlyEnergyMeter()
+    now = datetime(2026, 12, 28, 10, 0, tzinfo=UTC)
+
+    meter.update(50.0, now)
+    meter.update(54.0, now)
+    meter.update(1.0, now)
+    assert meter.this_month_kwh == 4.0
+
+    meter.update(2.5, now)
+    assert meter.this_month_kwh == 5.5
+
+
+def test_monthly_meter_rolls_over_at_month_and_year_change() -> None:
+    meter = MonthlyEnergyMeter()
+    meter.update(100.0, datetime(2026, 12, 31, 23, 59, 50, tzinfo=UTC))
+    meter.update(110.0, datetime(2026, 12, 31, 23, 59, 59, tzinfo=UTC))
+
+    meter.update(111.0, datetime(2027, 1, 1, 0, 0, 5, tzinfo=UTC))
+    assert (meter.year, meter.month) == (2027, 1)
+    assert meter.last_month_kwh == 10.0
+    assert meter.this_month_kwh == 1.0
+
+
+def test_monthly_meter_skipped_months_reset_both_totals() -> None:
+    meter = MonthlyEnergyMeter()
+    meter.update(100.0, datetime(2026, 10, 1, 12, 0, tzinfo=UTC))
+    meter.update(150.0, datetime(2026, 10, 15, 12, 0, tzinfo=UTC))
+
+    meter.update(200.0, datetime(2027, 1, 5, 12, 0, tzinfo=UTC))
+    assert meter.last_month_kwh == 0.0
+    assert meter.this_month_kwh == 0.0
+
+    meter.update(203.0, datetime(2027, 1, 5, 12, 0, 10, tzinfo=UTC))
+    assert meter.this_month_kwh == 3.0
+
+
+def test_monthly_meter_restore_roundtrip_recovers_missed_delta() -> None:
+    meter = MonthlyEnergyMeter()
+    now = datetime(2026, 12, 28, 10, 0, tzinfo=UTC)
+    meter.update(100.0, now)
+    meter.update(110.0, now)
+
+    saved = meter.as_dict()
+    restored = MonthlyEnergyMeter()
+    restored.restore(saved)
+    assert restored.as_dict() == saved
+
+    restored.update(113.5, now)
+    assert restored.this_month_kwh == 13.5
+
+    fresh = MonthlyEnergyMeter()
+    fresh.restore({"year": "bad", "this_month_kwh": "oops"})
+    assert fresh.as_dict() == meter.__class__().as_dict()

@@ -1,12 +1,22 @@
 """DataUpdateCoordinator for Simple Energy Management."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
+import math
+from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.const import (
+    ATTR_UNIT_OF_MEASUREMENT,
+    STATE_ON,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+    UnitOfEnergy,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.util import dt as dt_util
 
 from .const import (
     CONF_CAR_SOC_ENTITY,
@@ -43,7 +53,12 @@ from .const import (
     OPTION_TARGET_SOC,
     SUPPORTED_PHASES,
 )
-from .vendor.sem import ChargeController, ChargeDecision, EnergySnapshot
+from .vendor.sem import (
+    ChargeController,
+    ChargeDecision,
+    EnergySnapshot,
+    MonthlyEnergyMeter,
+)
 
 
 @dataclass
@@ -109,6 +124,8 @@ class SimpleEnergyCoordinator(DataUpdateCoordinator[SEMData]):
             0.0, float(options.get(OPTION_STOP_DELAY_S, DEFAULT_STOP_DELAY_S))
         )
         self._last_written_current: float | None = None
+        self.monthly_energy = MonthlyEnergyMeter()
+        self._monthly_energy_restored = False
 
     def _state_value(self, entity_id: str | None) -> str | None:
         """Return a raw state string, or None when the source is unusable."""
@@ -136,6 +153,34 @@ class SimpleEnergyCoordinator(DataUpdateCoordinator[SEMData]):
             return None
         return raw == STATE_ON
 
+    def _read_energy_kwh(self, entity_id: str) -> float | None:
+        """Read a cumulative energy state and convert it to kWh."""
+        raw = self._state_value(entity_id)
+        if raw is None:
+            return None
+        try:
+            value = float(raw)
+        except ValueError:
+            return None
+        if not math.isfinite(value):
+            return None
+        state = self.hass.states.get(entity_id)
+        unit = state.attributes.get(ATTR_UNIT_OF_MEASUREMENT) if state else None
+        factor = 1.0
+        if unit == UnitOfEnergy.WATT_HOUR:
+            factor = 0.001
+        elif unit == UnitOfEnergy.MEGA_WATT_HOUR:
+            factor = 1000.0
+        return value * factor
+
+    def restore_monthly_energy(self, data: Mapping[str, Any]) -> bool:
+        """Restore persisted monthly energy once; return True when applied."""
+        if self._monthly_energy_restored:
+            return False
+        self.monthly_energy.restore(data)
+        self._monthly_energy_restored = True
+        return True
+
     def _can_write(self, data: SEMData) -> bool:
         """Guard outputs: never act on missing source data."""
         if data.current_limit_a is None:
@@ -161,11 +206,14 @@ class SimpleEnergyCoordinator(DataUpdateCoordinator[SEMData]):
         source = self.config_entry.data
         use_soc = bool(self.car_soc_entity)
         current_limit_a = self._read_float(source[CONF_CHARGER_CURRENT_LIMIT_ENTITY])
+        cumulative_energy_kwh = self._read_energy_kwh(
+            source[CONF_CHARGER_ENERGY_ENTITY]
+        )
         snapshot = EnergySnapshot(
             p1_power_w=self._read_float(source[CONF_P1_POWER_ENTITY]),
             pv_power_w=self._read_float(source.get(CONF_INVERTER_POWER_ENTITY)),
             charger_power_w=self._read_float(source.get(CONF_CHARGER_POWER_ENTITY)),
-            cumulative_energy_kwh=self._read_float(source[CONF_CHARGER_ENERGY_ENTITY]),
+            cumulative_energy_kwh=cumulative_energy_kwh,
             charging=self._read_bool(source.get(CONF_CHARGER_CHARGING_ENTITY)),
             car_soc_pct=self._read_float(self.car_soc_entity) if use_soc else None,
             grid_power_w=self._read_float(
@@ -173,6 +221,7 @@ class SimpleEnergyCoordinator(DataUpdateCoordinator[SEMData]):
             ),
             charger_current_limit_a=current_limit_a,
         )
+        self.monthly_energy.update(cumulative_energy_kwh, dt_util.now())
         decision = self.controller.update(
             snapshot,
             mode=self.mode,

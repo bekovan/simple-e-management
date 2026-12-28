@@ -39,6 +39,8 @@ views:
               - entity: sensor.simple_energy_management_charger_power
               - entity: sensor.simple_energy_management_recommended_current
               - entity: sensor.simple_energy_management_energy_added_this_session
+              - entity: sensor.simple_energy_management_energy_charged_this_month
+              - entity: sensor.simple_energy_management_energy_charged_last_month
               - entity: sensor.simple_energy_management_charge_target
 
           - type: history-graph
@@ -49,6 +51,38 @@ views:
               - entity: sensor.simple_energy_management_surplus_power
               - entity: sensor.simple_energy_management_pv_power
               - entity: sensor.simple_energy_management_charger_power
+
+          - type: markdown
+            title: "Source devices"
+            content: |
+              {%- set ns = namespace(items=[], devices=[]) -%}
+              {%- for dom in ['huawei_sun', 'homewizard', 'abb_terra_charger'] -%}
+              {%- for e in integration_entities(dom) -%}
+              {%- set s = states[e] -%}
+              {%- if s is not none -%}
+              {%- set dc = state_attr(e, 'device_class') -%}
+              {%- set ok = (dc == 'battery') or ('input_power' in e) or (e.endswith('_battery_power')) or (e.endswith('p1_meter_power')) or (e.endswith('_charger_state')) or (s.domain == 'binary_sensor' and e.endswith('_charger_charging')) -%}
+              {%- if ok -%}
+              {%- set d = device_name(e) or 'Other' -%}
+              {%- set ns.items = ns.items + [d ~ '|' ~ e] -%}
+              {%- if d not in ns.devices -%}
+              {%- set ns.devices = ns.devices + [d] -%}
+              {%- endif -%}
+              {%- endif -%}
+              {%- endif -%}
+              {%- endfor -%}
+              {%- endfor -%}
+              {% for d in ns.devices | sort -%}
+              ### {{ d }}
+              | Sensor | Value |
+              | --- | --- |
+              {% for item in ns.items if item.split('|')[0] == d -%}
+              {% set e = item.split('|')[1] -%}
+              | {{ state_attr(e, 'friendly_name') }} | {{ states(e) }}{% set u = state_attr(e, 'unit_of_measurement') %}{{ (' ' ~ u) if u else '' }} |
+              {% endfor -%}
+              {% if not loop.last %}
+              {% endif -%}
+              {% endfor -%}
 
           - type: entities
             title: "Charging control"

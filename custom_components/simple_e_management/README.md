@@ -6,7 +6,7 @@
 [![Lint](https://github.com/bekovan/simple_e_management/actions/workflows/lint.yml/badge.svg)](https://github.com/bekovan/simple_e_management/actions/workflows/lint.yml)
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://github.com/hacs/integration)
 [![GitHub Release](https://img.shields.io/github/v/release/bekovan/simple_e_management?sort=semver)](https://github.com/bekovan/simple_e_management/releases)
-[![License: MIT](https://img.shields.io/github/license/bekovan/simple_e_management.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/github/license/bekovan/simple_e_management.svg)](LICENSE.txt)
 
 A Home Assistant custom integration that brings the ABB Terra charger, the
 Huawei SUN2000 inverter and the HomeWizard P1 meter together into one energy
@@ -18,6 +18,9 @@ overview, and controls the charger current from three selectable strategies.
 
 - One overview with surplus power, PV power, charger power, energy added this
   session, charge progress, recommended current and a human-readable status.
+- Monthly EV energy totals (**Energy charged this month** and **Energy charged
+  last month**) accumulated from the charger energy sensor and kept across
+  restarts.
 - Three charge modes: **surplus**, **minimal current** and **user-defined
   current**, plus **off**.
 - Configurable charger phases (1 or 3); surplus power is converted to charging
@@ -74,7 +77,7 @@ directory and restart Home Assistant.
 | Field | Required | Description |
 |---|---|---|
 | P1 meter net power sensor | yes | HomeWizard power sensor. Negative watts mean export/surplus. |
-| Charger cumulative energy sensor | yes | ABB Terra `Energy Delivered` (Wh/kWh, `total_increasing`). |
+| Charger cumulative energy sensor | yes | ABB Terra `Energy Delivered` (Wh, kWh or MWh, `total_increasing`; converted to kWh). |
 | Charger charging current limit number | yes | ABB Terra `Charging Current Limit` (0–32 A); this is what the integration writes. |
 | Charger phases | yes (default 3) | `1` for a single-phase charger, `3` for three-phase; used to convert surplus watts into charging current. Existing configurations remain three-phase. |
 | Huawei inverter PV power sensor | no | Adds `PV power` to the overview and dashboard. |
@@ -109,6 +112,16 @@ from the live reading. When the difference reaches the target, it writes 0 A and
 latches the stop. Changing the target or the mode starts a new goal. A newly
 detected charging session and a cumulative counter that drops backwards also
 start a fresh tracking window, so a counter reset cannot look like added energy.
+
+The cumulative energy source may report in Wh, kWh or MWh; readings are
+converted to kWh before comparing with targets or accumulating monthly totals.
+**Energy charged this month** and **Energy charged last month** accumulate the
+charger energy per local calendar month. At local midnight on the first day of
+each month, the finished month moves to *Energy charged last month* and *Energy
+charged this month* restarts at 0 kWh (if HA was off for more than one month,
+last month becomes 0 kWh). Both sensors start at 0 kWh when first installed —
+they do not backfill history — ignore counter resets and unavailable source
+readings, and restore their totals after restarts.
 
 **Charge to SOC** is the EV battery state of charge to stop at (0–100 %, 0 = no
 SOC limit), set by the user with the `Charge to SOC` number. When an EV battery
@@ -174,6 +187,8 @@ Safety behaviour:
 | Sensor | Charger power | Charger power (optional source) |
 | Sensor | Car battery SOC | Car battery state of charge (optional source) |
 | Sensor | Energy added this session | Charge progress in kWh |
+| Sensor | Energy charged this month | EV energy charged in the current calendar month (kWh) |
+| Sensor | Energy charged last month | EV energy charged in the previous calendar month (kWh) |
 | Sensor | Charge target | Configured target, for graphs |
 | Sensor | Charge progress | Percentage of target reached |
 | Sensor | Recommended current | Current the controller wants |
@@ -186,10 +201,14 @@ All control values are saved in the config entry options and survive restarts.
 ## Dashboard
 
 The integration ships `dashboards/simple_e_management.yaml` as a complete
-Lovelace dashboard (title **Energy management**) with gauges, live values,
-history graphs, charging controls and a **Grid import limit** card. Its entity
-references use stable `simple_energy_management_*` IDs, independent of the
-device's area.
+Lovelace dashboard (title **Energy management**) with gauges, a **Live power**
+card, a **Power flows** history graph, a **Source devices** overview of the
+wallbox/P1/inverter sources, **Charging control**, **Grid import limit** and a
+short usage note. The **Live power** card lists
+`sensor.simple_energy_management_energy_charged_this_month` and
+`sensor.simple_energy_management_energy_charged_last_month` directly below
+*Energy added this session*. Its entity references use stable
+`simple_energy_management_*` IDs, independent of the device's area.
 
 To have the dashboard load automatically when Home Assistant starts, add this to
 `configuration.yaml` as part of the installation and restart Home Assistant:
@@ -236,9 +255,10 @@ pip install pytest
 pytest tests/test_sem.py -q
 ```
 
-`tests/test_config_flow.py` covers the config flow and entry setup/unload. It
-requires `pytest-homeassistant-custom-component` and a Home Assistant Python
-environment:
+`tests/test_config_flow.py` covers the config flow and entry setup/unload, and
+`tests/test_sensor.py` covers Wh→kWh conversion, monthly rollover and restart
+restore of the monthly EV energy sensors. They require
+`pytest-homeassistant-custom-component` and a Home Assistant Python environment:
 
 ```bash
 pip install pytest-homeassistant-custom-component
@@ -263,4 +283,4 @@ home-assistant.io documentation) are not applicable to a custom repository.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE.txt).
