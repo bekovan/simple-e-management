@@ -56,6 +56,47 @@ def _is_valid_source(hass: HomeAssistant, entity_id: str, domain: Platform) -> b
     )
 
 
+def _source_schema() -> probatio.Schema:
+    """Return the source selector schema shared by user and reconfigure steps."""
+    power_selector = selector.EntitySelector(
+        selector.EntitySelectorConfig(domain=[Platform.SENSOR], device_class="power")
+    )
+    energy_selector = selector.EntitySelector(
+        selector.EntitySelectorConfig(domain=[Platform.SENSOR], device_class="energy")
+    )
+    return probatio.Schema(
+        {
+            probatio.Required(CONF_P1_POWER_ENTITY): power_selector,
+            probatio.Required(CONF_CHARGER_ENERGY_ENTITY): energy_selector,
+            probatio.Required(
+                CONF_CHARGER_CURRENT_LIMIT_ENTITY
+            ): selector.EntitySelector(
+                selector.EntitySelectorConfig(domain=[Platform.NUMBER])
+            ),
+            probatio.Required(
+                CONF_PHASES, default=str(DEFAULT_PHASES)
+            ): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=[
+                        selector.SelectOptionDict(
+                            value="1", label="1 phase (single-phase charger)"
+                        ),
+                        selector.SelectOptionDict(value="3", label="3 phases"),
+                    ],
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                )
+            ),
+            probatio.Optional(CONF_INVERTER_POWER_ENTITY): power_selector,
+            probatio.Optional(CONF_CHARGER_POWER_ENTITY): power_selector,
+            probatio.Optional(CONF_CHARGER_CHARGING_ENTITY): selector.EntitySelector(
+                selector.EntitySelectorConfig(domain=[Platform.BINARY_SENSOR])
+            ),
+            probatio.Optional(CONF_CAR_SOC_ENTITY): CAR_SOC_SELECTOR,
+            probatio.Optional(CONF_GRID_POWER_ENTITY): GRID_POWER_SELECTOR,
+        }
+    )
+
+
 class SimpleEnergyManagementConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle the config flow for Simple Energy Management."""
 
@@ -100,50 +141,69 @@ class SimpleEnergyManagementConfigFlow(config_entries.ConfigFlow, domain=DOMAIN)
                     title="Simple Energy Management", data=user_input
                 )
 
-        power_selector = selector.EntitySelector(
-            selector.EntitySelectorConfig(
-                domain=[Platform.SENSOR], device_class="power"
+        return self.async_show_form(
+            step_id="user", data_schema=_source_schema(), errors=errors
+        )
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Handle reconfiguration of the source entities and charger phases."""
+        entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            errors = self._validate_sources(user_input)
+            new_unique_id = ":".join(
+                user_input[key]
+                for key in (
+                    CONF_P1_POWER_ENTITY,
+                    CONF_CHARGER_ENERGY_ENTITY,
+                    CONF_CHARGER_CURRENT_LIMIT_ENTITY,
+                )
             )
-        )
-        energy_selector = selector.EntitySelector(
-            selector.EntitySelectorConfig(
-                domain=[Platform.SENSOR], device_class="energy"
+            existing = self.hass.config_entries.async_entry_for_domain_unique_id(
+                DOMAIN, new_unique_id
             )
+            if existing is not None and existing.entry_id != entry.entry_id:
+                return self.async_abort(reason="already_configured")
+            if not errors:
+                options = {
+                    **entry.options,
+                    CONF_CAR_SOC_ENTITY: user_input.get(CONF_CAR_SOC_ENTITY) or "",
+                    CONF_GRID_POWER_ENTITY: user_input.get(CONF_GRID_POWER_ENTITY)
+                    or "",
+                }
+                return self.async_update_reload_and_abort(
+                    entry,
+                    unique_id=new_unique_id,
+                    data=dict(user_input),
+                    options=options,
+                    reload_even_if_entry_is_unchanged=False,
+                )
+
+        suggested_source: dict[str, Any]
+        if user_input is None:
+            suggested_source = dict(entry.data)
+            for key in (CONF_CAR_SOC_ENTITY, CONF_GRID_POWER_ENTITY):
+                if key in entry.options:
+                    suggested_source[key] = entry.options[key]
+        else:
+            suggested_source = user_input
+        suggested: dict[str, Any] = {
+            key: value for key, value in suggested_source.items() if value
+        }
+        raw_phases = str(suggested_source.get(CONF_PHASES, DEFAULT_PHASES))
+        suggested[CONF_PHASES] = (
+            raw_phases if raw_phases in ("1", "3") else str(DEFAULT_PHASES)
         )
-        schema = probatio.Schema(
-            {
-                probatio.Required(CONF_P1_POWER_ENTITY): power_selector,
-                probatio.Required(CONF_CHARGER_ENERGY_ENTITY): energy_selector,
-                probatio.Required(
-                    CONF_CHARGER_CURRENT_LIMIT_ENTITY
-                ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain=[Platform.NUMBER])
-                ),
-                probatio.Required(
-                    CONF_PHASES, default=str(DEFAULT_PHASES)
-                ): selector.SelectSelector(
-                    selector.SelectSelectorConfig(
-                        options=[
-                            selector.SelectOptionDict(
-                                value="1", label="1 phase (single-phase charger)"
-                            ),
-                            selector.SelectOptionDict(value="3", label="3 phases"),
-                        ],
-                        mode=selector.SelectSelectorMode.DROPDOWN,
-                    )
-                ),
-                probatio.Optional(CONF_INVERTER_POWER_ENTITY): power_selector,
-                probatio.Optional(CONF_CHARGER_POWER_ENTITY): power_selector,
-                probatio.Optional(
-                    CONF_CHARGER_CHARGING_ENTITY
-                ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain=[Platform.BINARY_SENSOR])
-                ),
-                probatio.Optional(CONF_CAR_SOC_ENTITY): CAR_SOC_SELECTOR,
-                probatio.Optional(CONF_GRID_POWER_ENTITY): GRID_POWER_SELECTOR,
-            }
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=self.add_suggested_values_to_schema(
+                _source_schema(), suggested
+            ),
+            errors=errors,
         )
-        return self.async_show_form(step_id="user", data_schema=schema, errors=errors)
 
     @staticmethod
     @callback

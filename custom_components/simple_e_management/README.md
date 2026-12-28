@@ -36,6 +36,9 @@ overview, and controls the charger current from three selectable strategies.
 - Validated config flow with unique source entities; one config entry per
   installation. If a required source disappears later, setup retries instead of
   failing permanently.
+- Reconfigure source entities and charger phases after installation via
+  **Settings → Devices & services → Simple Energy Management → ⋮ → Reconfigure**,
+  without deleting the entry.
 - A Lovelace dashboard with gauges, live values, history graphs, charging
   controls and the grid import limit, shipped as a YAML dashboard that loads on
   startup when registered in `configuration.yaml`.
@@ -90,9 +93,18 @@ Because entity IDs differ between installations, all sources are selected in
 the config flow rather than hard-coded. The flow checks that each selected
 entity exists, has the expected entity domain and is not used for another source
 role. Only one config entry is supported; the three required source entities
-identify the instance. The EV battery SOC and grid power sensors can also be
-changed or cleared later via the integration's **Configure** (options) flow
-without removing the entry.
+identify the instance.
+
+After installation you can change any source entity or the charger phases via
+**Settings → Devices & services → Simple Energy Management → ⋮ → Reconfigure**.
+The form is prefilled with the current values; clear an optional field to remove
+that source. Saving reloads the integration automatically and keeps entity IDs,
+monthly energy totals and all control options (charge mode, targets, delays and
+limits); *Energy added this session* starts over from the current charger
+reading. The entry's unique ID is updated if one of the three required source
+entities changes. The EV battery SOC and grid power sensors can also be changed
+or cleared via the integration's **Configure** (options) flow; both flows stay
+in sync for those two fields.
 
 ## How charging control works
 

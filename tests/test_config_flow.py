@@ -10,12 +10,18 @@ from custom_components.simple_e_management.const import (
     CONF_CAR_SOC_ENTITY,
     CONF_CHARGER_CURRENT_LIMIT_ENTITY,
     CONF_CHARGER_ENERGY_ENTITY,
+    CONF_CHARGER_POWER_ENTITY,
     CONF_GRID_POWER_ENTITY,
     CONF_P1_POWER_ENTITY,
     CONF_PHASES,
     DOMAIN,
+    OPTION_TARGET,
 )
-from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
+from homeassistant.config_entries import (
+    SOURCE_RECONFIGURE,
+    SOURCE_USER,
+    ConfigEntryState,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 
@@ -276,3 +282,193 @@ async def test_setup_and_unload(hass: HomeAssistant) -> None:
     await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
     assert entry.state is ConfigEntryState.NOT_LOADED
+
+
+async def test_reconfigure_prefills_and_updates_sources_and_phases(
+    hass: HomeAssistant,
+) -> None:
+    """Reconfigure prefills current sources, updates them and reloads the entry."""
+    async_mock_service(hass, "number", "set_value")
+    _set_required_states(hass)
+    hass.states.async_set("sensor.p1_power_alt", "-1200.0", {"device_class": "power"})
+    hass.states.async_set("sensor.charger_power", "2300.0", {"device_class": "power"})
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={**USER_INPUT, CONF_PHASES: "3"},
+        unique_id="sensor.p1_power:sensor.charger_energy:number.charger_current_limit",
+    )
+    entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.supports_reconfigure is True
+
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": SOURCE_RECONFIGURE, "entry_id": entry.entry_id},
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "reconfigure"
+    suggested = {
+        key.schema: (key.description or {}).get("suggested_value")
+        for key in result["data_schema"].schema
+    }
+    assert suggested[CONF_P1_POWER_ENTITY] == USER_INPUT[CONF_P1_POWER_ENTITY]
+    assert suggested[CONF_PHASES] == "3"
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {
+            **USER_INPUT,
+            CONF_P1_POWER_ENTITY: "sensor.p1_power_alt",
+            CONF_PHASES: "1",
+            CONF_CHARGER_POWER_ENTITY: "sensor.charger_power",
+        },
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    await hass.async_block_till_done()
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.data[CONF_P1_POWER_ENTITY] == "sensor.p1_power_alt"
+    assert entry.data[CONF_PHASES] == "1"
+    assert entry.data[CONF_CHARGER_POWER_ENTITY] == "sensor.charger_power"
+    assert (
+        entry.unique_id
+        == "sensor.p1_power_alt:sensor.charger_energy:number.charger_current_limit"
+    )
+    assert entry.runtime_data.controller.surplus.phases == 1
+    assert entry.runtime_data.data.snapshot.charger_power_w == 2300.0
+
+
+async def test_reconfigure_rejects_invalid_and_duplicate_sources(
+    hass: HomeAssistant,
+) -> None:
+    """Reconfigure validates sources like setup and leaves entry data untouched."""
+    async_mock_service(hass, "number", "set_value")
+    _set_required_states(hass)
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data=dict(USER_INPUT),
+        unique_id="sensor.p1_power:sensor.charger_energy:number.charger_current_limit",
+    )
+    entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    original_data = dict(entry.data)
+
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": SOURCE_RECONFIGURE, "entry_id": entry.entry_id},
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {**USER_INPUT, CONF_P1_POWER_ENTITY: "sensor.does_not_exist"},
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {CONF_P1_POWER_ENTITY: "invalid_source_entity"}
+    assert dict(entry.data) == original_data
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {**USER_INPUT, CONF_CHARGER_ENERGY_ENTITY: USER_INPUT[CONF_P1_POWER_ENTITY]},
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"]["base"] == "duplicate_source_entity"
+    assert dict(entry.data) == original_data
+
+
+async def test_reconfigure_clears_optional_and_syncs_options(
+    hass: HomeAssistant,
+) -> None:
+    """Reconfigure clears optional sources, syncs options and keeps other options."""
+    async_mock_service(hass, "number", "set_value")
+    _set_required_states(hass)
+    hass.states.async_set("sensor.old_grid", "500.0", {"device_class": "power"})
+    hass.states.async_set("sensor.new_grid", "800.0", {"device_class": "power"})
+    hass.states.async_set("sensor.car_soc", "80", {"device_class": "battery"})
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            **USER_INPUT,
+            CONF_CAR_SOC_ENTITY: "sensor.car_soc",
+            CONF_GRID_POWER_ENTITY: "sensor.old_grid",
+        },
+        options={
+            OPTION_TARGET: 7.5,
+            CONF_GRID_POWER_ENTITY: "sensor.old_grid",
+        },
+    )
+    entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.runtime_data.grid_power_entity == "sensor.old_grid"
+    assert entry.runtime_data.car_soc_entity == "sensor.car_soc"
+
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": SOURCE_RECONFIGURE, "entry_id": entry.entry_id},
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {**USER_INPUT, CONF_GRID_POWER_ENTITY: "sensor.new_grid"},
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    await hass.async_block_till_done()
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert CONF_CAR_SOC_ENTITY not in entry.data
+    assert entry.data[CONF_GRID_POWER_ENTITY] == "sensor.new_grid"
+    assert entry.options[CONF_CAR_SOC_ENTITY] == ""
+    assert entry.options[CONF_GRID_POWER_ENTITY] == "sensor.new_grid"
+    assert entry.options[OPTION_TARGET] == 7.5
+    assert entry.runtime_data.grid_power_entity == "sensor.new_grid"
+    assert entry.runtime_data.car_soc_entity is None
+    assert entry.runtime_data.target_kwh == 7.5
+
+
+async def test_reconfigure_prefills_options_override_and_checks_unique_id(
+    hass: HomeAssistant,
+) -> None:
+    """Reconfigure prefills options overrides and rejects a taken unique ID."""
+    async_mock_service(hass, "number", "set_value")
+    _set_required_states(hass)
+    hass.states.async_set("sensor.soc_old", "50", {"device_class": "battery"})
+    hass.states.async_set("sensor.soc_opt", "60", {"device_class": "battery"})
+    other_entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={**USER_INPUT, CONF_P1_POWER_ENTITY: "sensor.p1_other"},
+        unique_id="sensor.p1_other:sensor.charger_energy:number.charger_current_limit",
+    )
+    other_entry.add_to_hass(hass)
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={**USER_INPUT, CONF_CAR_SOC_ENTITY: "sensor.soc_old"},
+        options={CONF_CAR_SOC_ENTITY: "sensor.soc_opt"},
+        unique_id="sensor.p1_power:sensor.charger_energy:number.charger_current_limit",
+    )
+    entry.add_to_hass(hass)
+
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": SOURCE_RECONFIGURE, "entry_id": entry.entry_id},
+    )
+    suggested = {
+        key.schema: (key.description or {}).get("suggested_value")
+        for key in result["data_schema"].schema
+    }
+    assert suggested[CONF_CAR_SOC_ENTITY] == "sensor.soc_opt"
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {**USER_INPUT, CONF_P1_POWER_ENTITY: "sensor.p1_other"},
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "already_configured"
+    assert (
+        entry.unique_id
+        == "sensor.p1_power:sensor.charger_energy:number.charger_current_limit"
+    )
