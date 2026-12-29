@@ -36,7 +36,7 @@
       },
       "reconfigure": {
         "title": "Reconfigure Simple Energy Management",
-        "description": "Change the source entities or charger phases. Clear an optional field to remove it. Saving reloads the integration; existing controls and monthly totals are kept.",
+        "description": "Change the source entities, charger phases or air-conditioning shedding setup. Clear an optional field to remove it. Saving reloads the integration; existing controls and monthly totals are kept.",
         "data": {
           "p1_power_entity": "P1 meter net power sensor (negative = export)",
           "charger_energy_entity": "Charger cumulative energy sensor",
@@ -46,7 +46,13 @@
           "charger_power_entity": "Charger power sensor (optional)",
           "charger_charging_entity": "Charger charging binary sensor (optional)",
           "car_soc_entity": "EV battery SOC sensor (optional)",
-          "grid_power_entity": "Grid power sensor (optional, positive = import)"
+          "grid_power_entity": "Grid power sensor (optional, positive = import)",
+          "airco_entity_1": "Air conditioning 1 (switched off first, optional)",
+          "airco_entity_2": "Air conditioning 2 (switched off second, optional)",
+          "airco_entity_3": "Air conditioning 3 (switched off third, optional)",
+          "airco_shed_delay_s": "Air-conditioning shed delay (seconds)",
+          "airco_step_delay_s": "Delay between air-conditioning switch actions (seconds)",
+          "airco_restore_delay_s": "Air-conditioning restore delay (seconds)"
         },
         "data_description": {
           "p1_power_entity": "Net power from the P1 meter; negative values mean export to the grid.",
@@ -57,26 +63,45 @@
           "charger_power_entity": "Optional charger power sensor; adds a charger power overview sensor.",
           "charger_charging_entity": "Optional charging indicator; adds a charging active binary sensor.",
           "car_soc_entity": "Battery state-of-charge sensor (%) of the car; when set, SOC replaces the kWh charge target.",
-          "grid_power_entity": "Grid meter power sensor (W, positive = import); used by the Grid power limit."
+          "grid_power_entity": "Grid meter power sensor (W, positive = import); used by the Grid power limit.",
+          "airco_entity_1": "First switch turned off if grid import is still above the limit after the EV charger has stopped.",
+          "airco_entity_2": "Second switch turned off if grid import is still above the limit.",
+          "airco_entity_3": "Third switch turned off if grid import is still above the limit.",
+          "airco_shed_delay_s": "How long import must stay above the limit after the charger reaches 0 A before shedding starts.",
+          "airco_step_delay_s": "Wait between successive switch-off or switch-on actions so import can settle.",
+          "airco_restore_delay_s": "How long import must stay at or below the limit before restoring switches in reverse order."
         }
       }
     }
   },
   "options": {
     "error": {
-      "invalid_source_entity": "Select an existing entity of the expected type."
+      "invalid_source_entity": "Select an existing entity of the expected type.",
+      "duplicate_source_entity": "Each source role must use a different entity."
     },
     "step": {
       "init": {
         "title": "Simple Energy Management options",
-        "description": "Select the optional EV battery SOC and grid power sensors. Clear a field to disable that feature.",
+        "description": "Select the optional EV battery SOC and grid power sensors, and up to three air-conditioning switches in the order they should be switched off. Clear a field to disable it.",
         "data": {
           "car_soc_entity": "EV battery SOC sensor (optional)",
-          "grid_power_entity": "Grid power sensor (optional, positive = import)"
+          "grid_power_entity": "Grid power sensor (optional, positive = import)",
+          "airco_entity_1": "Air conditioning 1 (switched off first, optional)",
+          "airco_entity_2": "Air conditioning 2 (switched off second, optional)",
+          "airco_entity_3": "Air conditioning 3 (switched off third, optional)",
+          "airco_shed_delay_s": "Air-conditioning shed delay (seconds)",
+          "airco_step_delay_s": "Delay between air-conditioning switch actions (seconds)",
+          "airco_restore_delay_s": "Air-conditioning restore delay (seconds)"
         },
         "data_description": {
           "car_soc_entity": "Battery state-of-charge sensor (%) of the car; leave empty to use the kWh charge target instead.",
-          "grid_power_entity": "Grid meter power sensor (W, positive = import); leave empty to fall back to the P1 power sensor."
+          "grid_power_entity": "Grid meter power sensor (W, positive = import); leave empty to fall back to the P1 power sensor.",
+          "airco_entity_1": "First switch turned off if grid import is still above the limit after the EV charger has stopped.",
+          "airco_entity_2": "Second switch turned off if grid import is still above the limit.",
+          "airco_entity_3": "Third switch turned off if grid import is still above the limit.",
+          "airco_shed_delay_s": "How long import must stay above the limit after the charger reaches 0 A before shedding starts.",
+          "airco_step_delay_s": "Wait between successive switch-off or switch-on actions so import can settle.",
+          "airco_restore_delay_s": "How long import must stay at or below the limit before restoring switches in reverse order."
         }
       }
     }
@@ -109,6 +134,11 @@
           "grid_limit_delay": "Grid import over limit, waiting before reducing",
           "grid_limit_active": "Reducing charging to respect grid power limit",
           "grid_limit_recovery": "Gradually restoring charging current",
+          "airco_shed_delay": "Waiting to switch off air conditioning",
+          "airco_shedding": "Switching off air conditioning in order",
+          "airco_shed_active": "Air conditioning shed, import still over limit",
+          "airco_restore_delay": "Waiting to restore air conditioning",
+          "airco_restoring": "Restoring air conditioning in reverse order",
           "unknown_mode": "Unknown mode"
         }
       }
@@ -120,7 +150,10 @@
       "manual_current": { "name": "User-defined current" },
       "minimum_current": { "name": "Minimum current" },
       "surplus_start_delay": { "name": "Surplus start delay" },
-      "surplus_stop_delay": { "name": "Surplus stop delay" }
+      "surplus_stop_delay": { "name": "Surplus stop delay" },
+      "airco_shed_delay_s": { "name": "Air-conditioning shed delay" },
+      "airco_step_delay_s": { "name": "Air-conditioning step delay" },
+      "airco_restore_delay_s": { "name": "Air-conditioning restore delay" }
     },
     "select": {
       "charge_mode": {
@@ -131,6 +164,18 @@
           "minimal": "Charge with the minimal current",
           "user": "Charge with a user-defined current"
         }
+      },
+      "airco_entity_1": {
+        "name": "Air conditioning 1 (first off)",
+        "state": { "none": "None" }
+      },
+      "airco_entity_2": {
+        "name": "Air conditioning 2 (second off)",
+        "state": { "none": "None" }
+      },
+      "airco_entity_3": {
+        "name": "Air conditioning 3 (third off)",
+        "state": { "none": "None" }
       }
     },
     "binary_sensor": {

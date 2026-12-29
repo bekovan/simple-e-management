@@ -56,6 +56,11 @@ STATUS_OPTIONS = (
     "grid_limit_delay",
     "grid_limit_active",
     "grid_limit_recovery",
+    "airco_shed_delay",
+    "airco_shedding",
+    "airco_shed_active",
+    "airco_restore_delay",
+    "airco_restoring",
     "unknown_mode",
 )
 
@@ -124,7 +129,9 @@ SENSORS: tuple[SEMSensorEntityDescription, ...] = (
         options=list(STATUS_OPTIONS),
         icon="mdi:information-outline",
         value_fn=lambda coordinator: (
-            coordinator.data.decision.reason if coordinator.data else None
+            (coordinator.data.airco_reason or coordinator.data.decision.reason)
+            if coordinator.data
+            else None
         ),
     ),
 )

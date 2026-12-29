@@ -14,6 +14,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "custom_components"))
 
 from simple_e_management.vendor.sem import (
+    AircoShedder,
     ChargeController,
     ChargeDecision,
     EnergySnapshot,
@@ -457,3 +458,137 @@ def test_monthly_meter_restore_roundtrip_recovers_missed_delta() -> None:
     fresh = MonthlyEnergyMeter()
     fresh.restore({"year": "bad", "this_month_kwh": "oops"})
     assert fresh.as_dict() == meter.__class__().as_dict()
+
+
+def test_airco_sheds_in_slot_order_and_restores_in_reverse() -> None:
+    shedder = AircoShedder(
+        ["switch.ac1", "switch.ac2", "switch.ac3"],
+        shed_delay_s=60,
+        step_delay_s=30,
+        restore_delay_s=300,
+    )
+    states = [True, True, True]
+
+    def update(now: float, grid_power_w: float, charger_stopped: bool = True):
+        return shedder.update(
+            now=now,
+            grid_power_w=grid_power_w,
+            grid_limit_w=2600,
+            desired_charger_current_a=0.0 if charger_stopped else 6.0,
+            charger_current_limit_a=0.0 if charger_stopped else 6.0,
+            airco_states=states,
+        )
+
+    # Charger still reducing: no shedding yet.
+    assert update(0, 3200, charger_stopped=False).actions == ()
+
+    # Charger stopped, import still over the limit: wait for the shed delay.
+    assert update(0, 3200).reason == "airco_shed_delay"
+    assert update(59, 3200).actions == ()
+    decision = update(60, 3200)
+    assert decision.actions == (("turn_off", "switch.ac1"),)
+    states[0] = False
+
+    assert update(70, 3200).actions == ()
+    decision = update(90, 3200)
+    assert decision.actions == (("turn_off", "switch.ac2"),)
+    states[1] = False
+
+    decision = update(120, 3200)
+    assert decision.actions == (("turn_off", "switch.ac3"),)
+    states[2] = False
+    assert update(150, 3200).reason == "airco_shed_active"
+
+    # Import drops below the limit: wait before restoring.
+    assert update(150, 2500).reason == "airco_restore_delay"
+    assert update(449, 2500).actions == ()
+    decision = update(450, 2500)
+    assert decision.actions == (("turn_on", "switch.ac3"),)
+    states[2] = True
+
+    assert update(470, 2500).actions == ()
+    decision = update(480, 2500)
+    assert decision.actions == (("turn_on", "switch.ac2"),)
+    states[1] = True
+
+    decision = update(510, 2500)
+    assert decision.actions == (("turn_on", "switch.ac1"),)
+    states[0] = True
+    assert update(520, 2500).actions == ()
+
+
+def test_airco_stops_shedding_when_import_recovers_after_one_unit() -> None:
+    shedder = AircoShedder(["switch.ac1", "switch.ac2"], step_delay_s=30)
+    states = [True, True]
+    args = {
+        "grid_power_w": 3200,
+        "grid_limit_w": 2600,
+        "desired_charger_current_a": 0.0,
+        "charger_current_limit_a": 0.0,
+        "airco_states": states,
+    }
+
+    assert shedder.update(now=0, **args).actions == ()
+    decision = shedder.update(now=60, **args)
+    assert decision.actions == (("turn_off", "switch.ac1"),)
+    states[0] = False
+
+    # Import recovers before the step delay: second unit must never be switched off.
+    args["grid_power_w"] = 2500
+    assert shedder.update(now=70, **args).reason == "airco_restore_delay"
+    decision = shedder.update(now=370, **args)
+    assert decision.actions == (("turn_on", "switch.ac1"),)
+    states[0] = True
+    assert shedder.update(now=400, **args).actions == ()
+    assert states == [True, True]
+
+
+def test_airco_respects_disabled_limit_and_missing_readings() -> None:
+    shedder = AircoShedder(["switch.ac1"])
+    states = [True]
+    assert shedder.update(
+        now=100,
+        grid_power_w=3200,
+        grid_limit_w=0,
+        desired_charger_current_a=0.0,
+        charger_current_limit_a=0.0,
+        airco_states=states,
+    ).actions == ()
+
+    assert shedder.update(
+        now=200,
+        grid_power_w=None,
+        grid_limit_w=2600,
+        desired_charger_current_a=0.0,
+        charger_current_limit_a=0.0,
+        airco_states=states,
+    ).actions == ()
+
+
+def test_airco_skips_manually_off_and_unavailable_units() -> None:
+    shedder = AircoShedder(
+        ["switch.ac1", "switch.ac2", "switch.ac3"],
+        shed_delay_s=0,
+        restore_delay_s=0,
+    )
+    states = [False, None, True]
+    args = {
+        "now": 100,
+        "grid_power_w": 3200,
+        "grid_limit_w": 2600,
+        "desired_charger_current_a": 0.0,
+        "charger_current_limit_a": 0.0,
+        "airco_states": states,
+    }
+    decision = shedder.update(**args)
+    assert decision.actions == (("turn_off", "switch.ac3"),)
+    states[2] = False
+
+    args["now"] = 200
+    args["grid_power_w"] = 2500
+    # Only the unit switched off by the integration is restored; slot 2 is
+    # unavailable and slot 1 was already off.
+    assert shedder.update(**args).actions == (("turn_on", "switch.ac3"),)
+    states[2] = True
+    assert shedder.update(**{**args, "now": 300}).actions == ()
+

@@ -30,5 +30,5 @@ class SimpleEnergyEntity(CoordinatorEntity[SimpleEnergyCoordinator]):
     @override
     def suggested_object_id(self) -> str | None:
         """Return a stable object ID independent of the device area."""
-        name = super().suggested_object_id
+        name = super().suggested_object_id or self.translation_key
         return None if name is None else f"simple_energy_management_{slugify(name)}"

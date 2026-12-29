@@ -7,7 +7,7 @@ can be lifted into a standalone package unchanged and can be tested directly
 by ``tests/test_sem.py`` without a Home Assistant environment.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 import math
@@ -52,6 +52,125 @@ class ChargeDecision:
 
     reason: str
     """Machine readable reason for the decision (also used as a status sensor)."""
+
+
+@dataclass(frozen=True)
+class AircoDecision:
+    """Result of one air-conditioning shedding evaluation."""
+
+    actions: tuple[tuple[str, str], ...] = ()
+    """Switch service calls to make: ("turn_off" or "turn_on", entity_id)."""
+
+    reason: str = ""
+    """Status while shedding or restoring, empty when inactive."""
+
+
+class AircoShedder:
+    """Switch off air-conditioning when stopping the EV charger is not enough.
+
+    Shedding starts only when grid import is above the configured limit and the
+    EV charger has been commanded to 0 A and reached 0 A. Configured switches
+    are turned off one at a time in the user-defined slot order, stopping as soon
+    as import is at or below the limit. Units turned off by this class are
+    restored in reverse order after import stays below the limit long enough.
+    """
+
+    def __init__(
+        self,
+        entities: Sequence[str],
+        *,
+        shed_delay_s: float = 60.0,
+        step_delay_s: float = 30.0,
+        restore_delay_s: float = 300.0,
+    ) -> None:
+        """Initialize with the ordered air-conditioning switch entities."""
+        self.entities = tuple(entity for entity in entities if entity)
+        self.shed_delay_s = max(0.0, shed_delay_s)
+        self.step_delay_s = max(0.0, step_delay_s)
+        self.restore_delay_s = max(0.0, restore_delay_s)
+        self._shed_by_us: list[bool] = [False] * len(self.entities)
+        self._over_since: float | None = None
+        self._under_since: float | None = None
+        self._step_since: float | None = None
+
+    def reset(self) -> None:
+        """Forget the shedding state, for example when reconfiguring."""
+        self._shed_by_us = [False] * len(self.entities)
+        self._over_since = None
+        self._under_since = None
+        self._step_since = None
+
+    def update(
+        self,
+        *,
+        now: float,
+        grid_power_w: float | None,
+        grid_limit_w: float,
+        desired_charger_current_a: float,
+        charger_current_limit_a: float | None,
+        airco_states: Sequence[bool | None],
+    ) -> AircoDecision:
+        """Evaluate grid import and return any switch action and status reason."""
+        if grid_limit_w <= 0 or not self.entities:
+            self.reset()
+            return AircoDecision()
+        if grid_power_w is None:
+            # Hold the current shedding state without guessing.
+            return AircoDecision()
+
+        charger_stopped = (
+            desired_charger_current_a <= 0
+            and charger_current_limit_a is not None
+            and charger_current_limit_a <= 0
+        )
+
+        if grid_power_w > grid_limit_w:
+            self._under_since = None
+            if not charger_stopped:
+                self._over_since = None
+                return AircoDecision()
+            if self._over_since is None:
+                self._over_since = now
+            if now - self._over_since < self.shed_delay_s:
+                return AircoDecision(reason="airco_shed_delay")
+            if self._step_since is not None and now - self._step_since < self.step_delay_s:
+                return AircoDecision(reason="airco_shedding")
+            for index, state in enumerate(airco_states):
+                if state is True:
+                    self._shed_by_us[index] = True
+                    self._step_since = now
+                    return AircoDecision(
+                        actions=(("turn_off", self.entities[index]),),
+                        reason="airco_shedding",
+                    )
+            reason = "airco_shed_active" if any(self._shed_by_us) else ""
+            return AircoDecision(reason=reason)
+
+        self._over_since = None
+        if not any(self._shed_by_us):
+            return AircoDecision()
+        if self._under_since is None:
+            self._under_since = now
+        if now - self._under_since < self.restore_delay_s:
+            return AircoDecision(reason="airco_restore_delay")
+        if self._step_since is not None and now - self._step_since < self.step_delay_s:
+            return AircoDecision(reason="airco_restoring")
+        for index in reversed(range(len(self.entities))):
+            if not self._shed_by_us[index]:
+                continue
+            state = airco_states[index]
+            if state is None:
+                continue
+            self._shed_by_us[index] = False
+            if state is True:
+                # Already switched back on manually; do not toggle it.
+                continue
+            self._step_since = now
+            return AircoDecision(
+                actions=(("turn_on", self.entities[index]),),
+                reason="airco_restoring",
+            )
+        return AircoDecision()
 
 
 @dataclass
@@ -124,7 +243,7 @@ class MonthlyEnergyMeter:
             last_kwh = float(data.get("last_month_kwh") or 0.0)
             source = data.get("last_source_kwh")
             source_kwh = float(source) if source is not None else None
-        except TypeError, ValueError:
+        except (TypeError, ValueError):
             return
         if not (math.isfinite(this_kwh) and math.isfinite(last_kwh)):
             return

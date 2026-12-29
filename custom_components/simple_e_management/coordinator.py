@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 import math
+import time
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -12,13 +13,15 @@ from homeassistant.const import (
     STATE_ON,
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
+    Platform,
     UnitOfEnergy,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, split_entity_id
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    AIRCO_ENTITY_SLOTS,
     CONF_CAR_SOC_ENTITY,
     CONF_CHARGER_CHARGING_ENTITY,
     CONF_CHARGER_CURRENT_LIMIT_ENTITY,
@@ -28,6 +31,9 @@ from .const import (
     CONF_INVERTER_POWER_ENTITY,
     CONF_P1_POWER_ENTITY,
     CONF_PHASES,
+    DEFAULT_AIRCO_RESTORE_DELAY_S,
+    DEFAULT_AIRCO_SHED_DELAY_S,
+    DEFAULT_AIRCO_STEP_DELAY_S,
     DEFAULT_GRID_POWER_LIMIT_W,
     DEFAULT_MANUAL_CURRENT,
     DEFAULT_MIN_CURRENT,
@@ -41,8 +47,12 @@ from .const import (
     GRID_OVER_DELAY_S,
     GRID_RECOVERY_S,
     LOGGER,
+    MAX_AIRCO_DELAY_S,
     MAX_GRID_POWER_LIMIT_W,
     MIN_CURRENT_CHANGE_A,
+    OPTION_AIRCO_RESTORE_DELAY_S,
+    OPTION_AIRCO_SHED_DELAY_S,
+    OPTION_AIRCO_STEP_DELAY_S,
     OPTION_GRID_POWER_LIMIT_W,
     OPTION_MANUAL_CURRENT,
     OPTION_MIN_CURRENT,
@@ -54,6 +64,8 @@ from .const import (
     SUPPORTED_PHASES,
 )
 from .vendor.sem import (
+    AircoDecision,
+    AircoShedder,
     ChargeController,
     ChargeDecision,
     EnergySnapshot,
@@ -68,6 +80,7 @@ class SEMData:
     snapshot: EnergySnapshot
     decision: ChargeDecision
     current_limit_a: float | None
+    airco_reason: str = ""
 
 
 type SimpleEnergyConfigEntry = ConfigEntry[SimpleEnergyCoordinator]
@@ -123,6 +136,26 @@ class SimpleEnergyCoordinator(DataUpdateCoordinator[SEMData]):
         self.stop_delay_s: float = max(
             0.0, float(options.get(OPTION_STOP_DELAY_S, DEFAULT_STOP_DELAY_S))
         )
+        self.airco_slots: tuple[str, ...] = tuple(
+            (options.get(key) or entry.data.get(key) or "")
+            for key in AIRCO_ENTITY_SLOTS
+        )
+        self.airco_entities: tuple[str, ...] = tuple(
+            entity for entity in self.airco_slots if entity
+        )
+        self.airco = AircoShedder(
+            self.airco_entities,
+            shed_delay_s=float(
+                options.get(OPTION_AIRCO_SHED_DELAY_S, DEFAULT_AIRCO_SHED_DELAY_S)
+            ),
+            step_delay_s=float(
+                options.get(OPTION_AIRCO_STEP_DELAY_S, DEFAULT_AIRCO_STEP_DELAY_S)
+            ),
+            restore_delay_s=float(
+                options.get(OPTION_AIRCO_RESTORE_DELAY_S, DEFAULT_AIRCO_RESTORE_DELAY_S)
+            ),
+        )
+        self._airco_initialized = False
         self._last_written_current: float | None = None
         self.monthly_energy = MonthlyEnergyMeter()
         self._monthly_energy_restored = False
@@ -257,6 +290,27 @@ class SimpleEnergyCoordinator(DataUpdateCoordinator[SEMData]):
             )
             self._last_written_current = decision.desired_current_a
 
+        airco_decision = AircoDecision()
+        if self._airco_initialized:
+            airco_decision = self.airco.update(
+                now=time.monotonic(),
+                grid_power_w=snapshot.grid_power_w,
+                grid_limit_w=self.grid_power_limit_w,
+                desired_charger_current_a=decision.desired_current_a,
+                charger_current_limit_a=current_limit_a,
+                airco_states=[
+                    self._read_bool(entity_id) for entity_id in self.airco_entities
+                ],
+            )
+            for service, entity_id in airco_decision.actions:
+                await self.hass.services.async_call(
+                    "switch", service, {"entity_id": entity_id}, blocking=True
+                )
+        else:
+            # Adopt the current state on the first poll: no surprise writes.
+            self._airco_initialized = True
+
+        data.airco_reason = airco_decision.reason
         return data
 
     def _save_options(self) -> None:
@@ -275,6 +329,17 @@ class SimpleEnergyCoordinator(DataUpdateCoordinator[SEMData]):
                 OPTION_MIN_CURRENT: self.min_current_a,
                 OPTION_START_DELAY_S: self.start_delay_s,
                 OPTION_STOP_DELAY_S: self.stop_delay_s,
+                **{
+                    key: (
+                        self.airco_slots[index]
+                        if index < len(self.airco_slots)
+                        else ""
+                    )
+                    for index, key in enumerate(AIRCO_ENTITY_SLOTS)
+                },
+                OPTION_AIRCO_SHED_DELAY_S: self.airco.shed_delay_s,
+                OPTION_AIRCO_STEP_DELAY_S: self.airco.step_delay_s,
+                OPTION_AIRCO_RESTORE_DELAY_S: self.airco.restore_delay_s,
             },
         )
 
@@ -323,5 +388,51 @@ class SimpleEnergyCoordinator(DataUpdateCoordinator[SEMData]):
     async def async_set_stop_delay(self, value: float) -> None:
         """Change how long charging continues after surplus disappears."""
         self.stop_delay_s = max(0.0, value)
+        self._save_options()
+        await self.async_request_refresh()
+
+    async def async_set_airco_entity(self, slot: int, entity_id: str) -> None:
+        """Change one ordered air-conditioning switch slot."""
+        if not 0 <= slot < len(self.airco_slots):
+            raise ValueError("Unknown air-conditioning slot")
+        entity_id = entity_id.strip()
+        if entity_id:
+            state = self.hass.states.get(entity_id)
+            if state is None or split_entity_id(entity_id)[0] != Platform.SWITCH:
+                raise ValueError("Select an existing switch entity")
+            if entity_id in (
+                other for index, other in enumerate(self.airco_slots) if index != slot
+            ):
+                raise ValueError(
+                    "Each air-conditioning slot must use a different switch"
+                )
+        slots = list(self.airco_slots)
+        slots[slot] = entity_id
+        self.airco_slots = tuple(slots)
+        self.airco_entities = tuple(entity for entity in self.airco_slots if entity)
+        self.airco = AircoShedder(
+            self.airco_entities,
+            shed_delay_s=self.airco.shed_delay_s,
+            step_delay_s=self.airco.step_delay_s,
+            restore_delay_s=self.airco.restore_delay_s,
+        )
+        self._save_options()
+        await self.async_request_refresh()
+
+    async def async_set_airco_shed_delay(self, value: float) -> None:
+        """Change how long import must stay high before shedding starts."""
+        self.airco.shed_delay_s = min(MAX_AIRCO_DELAY_S, max(0.0, value))
+        self._save_options()
+        await self.async_request_refresh()
+
+    async def async_set_airco_step_delay(self, value: float) -> None:
+        """Change the wait between successive switch actions."""
+        self.airco.step_delay_s = min(MAX_AIRCO_DELAY_S, max(0.0, value))
+        self._save_options()
+        await self.async_request_refresh()
+
+    async def async_set_airco_restore_delay(self, value: float) -> None:
+        """Change how long import must stay low before restoring switches."""
+        self.airco.restore_delay_s = min(MAX_AIRCO_DELAY_S, max(0.0, value))
         self._save_options()
         await self.async_request_refresh()

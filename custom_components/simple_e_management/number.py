@@ -17,8 +17,10 @@ from homeassistant.const import (
 )
 
 from .const import (
+    AIRCO_DELAY_STEP_S,
     DELAY_STEP_S,
     GRID_POWER_LIMIT_STEP_W,
+    MAX_AIRCO_DELAY_S,
     MAX_CURRENT_A,
     MAX_DELAY_S,
     MAX_GRID_POWER_LIMIT_W,
@@ -73,6 +75,27 @@ async def _set_start_delay(coordinator: SimpleEnergyCoordinator, value: float) -
 async def _set_stop_delay(coordinator: SimpleEnergyCoordinator, value: float) -> None:
     """Store a new surplus stop delay."""
     await coordinator.async_set_stop_delay(value)
+
+
+async def _set_airco_shed_delay(
+    coordinator: SimpleEnergyCoordinator, value: float
+) -> None:
+    """Store a new air-conditioning shed delay."""
+    await coordinator.async_set_airco_shed_delay(value)
+
+
+async def _set_airco_step_delay(
+    coordinator: SimpleEnergyCoordinator, value: float
+) -> None:
+    """Store a new delay between air-conditioning switch actions."""
+    await coordinator.async_set_airco_step_delay(value)
+
+
+async def _set_airco_restore_delay(
+    coordinator: SimpleEnergyCoordinator, value: float
+) -> None:
+    """Store a new air-conditioning restore delay."""
+    await coordinator.async_set_airco_restore_delay(value)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -167,6 +190,42 @@ NUMBERS: tuple[SEMNumberEntityDescription, ...] = (
         icon="mdi:timer-stop-outline",
         value_fn=lambda coordinator: coordinator.stop_delay_s,
         set_fn=_set_stop_delay,
+    ),
+    SEMNumberEntityDescription(
+        key="airco_shed_delay_s",
+        translation_key="airco_shed_delay_s",
+        native_min_value=0.0,
+        native_max_value=MAX_AIRCO_DELAY_S,
+        native_step=AIRCO_DELAY_STEP_S,
+        native_unit_of_measurement=UnitOfTime.SECONDS,
+        mode=NumberMode.BOX,
+        icon="mdi:timer-play-outline",
+        value_fn=lambda coordinator: coordinator.airco.shed_delay_s,
+        set_fn=_set_airco_shed_delay,
+    ),
+    SEMNumberEntityDescription(
+        key="airco_step_delay_s",
+        translation_key="airco_step_delay_s",
+        native_min_value=0.0,
+        native_max_value=MAX_AIRCO_DELAY_S,
+        native_step=AIRCO_DELAY_STEP_S,
+        native_unit_of_measurement=UnitOfTime.SECONDS,
+        mode=NumberMode.BOX,
+        icon="mdi:timer-outline",
+        value_fn=lambda coordinator: coordinator.airco.step_delay_s,
+        set_fn=_set_airco_step_delay,
+    ),
+    SEMNumberEntityDescription(
+        key="airco_restore_delay_s",
+        translation_key="airco_restore_delay_s",
+        native_min_value=0.0,
+        native_max_value=MAX_AIRCO_DELAY_S,
+        native_step=AIRCO_DELAY_STEP_S,
+        native_unit_of_measurement=UnitOfTime.SECONDS,
+        mode=NumberMode.BOX,
+        icon="mdi:timer-stop-outline",
+        value_fn=lambda coordinator: coordinator.airco.restore_delay_s,
+        set_fn=_set_airco_restore_delay,
     ),
 )
 

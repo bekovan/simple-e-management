@@ -18,6 +18,14 @@ CONF_CHARGER_POWER_ENTITY: Final = "charger_power_entity"
 CONF_CHARGER_CHARGING_ENTITY: Final = "charger_charging_entity"
 CONF_CAR_SOC_ENTITY: Final = "car_soc_entity"
 CONF_GRID_POWER_ENTITY: Final = "grid_power_entity"
+CONF_AIRCO_ENTITY_1: Final = "airco_entity_1"
+CONF_AIRCO_ENTITY_2: Final = "airco_entity_2"
+CONF_AIRCO_ENTITY_3: Final = "airco_entity_3"
+AIRCO_ENTITY_SLOTS: Final = (
+    CONF_AIRCO_ENTITY_1,
+    CONF_AIRCO_ENTITY_2,
+    CONF_AIRCO_ENTITY_3,
+)
 CONF_PHASES: Final = "phases"
 
 # Supported charger phase configurations and the default.
@@ -34,6 +42,9 @@ OPTION_MANUAL_CURRENT: Final = "manual_current_a"
 OPTION_MIN_CURRENT: Final = "min_current_a"
 OPTION_START_DELAY_S: Final = "start_delay_s"
 OPTION_STOP_DELAY_S: Final = "stop_delay_s"
+OPTION_AIRCO_SHED_DELAY_S: Final = "airco_shed_delay_s"
+OPTION_AIRCO_STEP_DELAY_S: Final = "airco_step_delay_s"
+OPTION_AIRCO_RESTORE_DELAY_S: Final = "airco_restore_delay_s"
 
 MODE_OFF: Final = "off"
 MODE_SURPLUS: Final = "surplus"
@@ -49,10 +60,15 @@ DEFAULT_MANUAL_CURRENT: Final = 6.0
 DEFAULT_MIN_CURRENT: Final = 6.0
 DEFAULT_START_DELAY_S: Final = 0.0
 DEFAULT_STOP_DELAY_S: Final = 0.0
+DEFAULT_AIRCO_SHED_DELAY_S: Final = 60.0
+DEFAULT_AIRCO_STEP_DELAY_S: Final = 30.0
+DEFAULT_AIRCO_RESTORE_DELAY_S: Final = 300.0
 DEFAULT_SCAN_INTERVAL: Final = 10
 
 MAX_DELAY_S: Final = 1800.0
 DELAY_STEP_S: Final = 5.0
+MAX_AIRCO_DELAY_S: Final = 3600.0
+AIRCO_DELAY_STEP_S: Final = 10.0
 
 MAX_CURRENT_A: Final = 32.0
 MAX_TARGET_KWH: Final = 200.0

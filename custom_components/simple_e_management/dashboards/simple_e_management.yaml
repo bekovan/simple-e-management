@@ -98,6 +98,16 @@ views:
             entities:
               - entity: number.simple_energy_management_grid_power_limit
 
+          - type: entities
+            title: "Air conditioning shedding"
+            entities:
+              - entity: select.simple_energy_management_airco_entity_1
+              - entity: select.simple_energy_management_airco_entity_2
+              - entity: select.simple_energy_management_airco_entity_3
+              - entity: number.simple_energy_management_airco_shed_delay_s
+              - entity: number.simple_energy_management_airco_step_delay_s
+              - entity: number.simple_energy_management_airco_restore_delay_s
+
           - type: markdown
             content: >-
               Set **Charge to add** (kWh) first. The charger is stopped with 0 A
@@ -106,3 +116,6 @@ views:
               **Grid power limit** (W, 0 = disabled) caps grid import. If import
               stays above the limit for 3 minutes, the charger current is reduced
               gradually until import is at or below the limit.
+              **Air conditioning shedding** switches off the selected switches in
+              order once the charger has stopped at 0 A and import is still above
+              the limit, and restores them in reverse order after import recovers.

@@ -33,15 +33,19 @@ overview, and controls the charger current from three selectable strategies.
 - Optional **grid import limit**: select a grid power sensor and set the maximum
   allowed import (W). If grid import stays above the limit for 3 minutes, the
   charging current is gradually reduced until import is at or below the limit.
+- Optional **air-conditioning shedding**: when stopping the EV charger is not
+  enough to bring import back under the limit, up to three user-defined air-conditioning
+  switches are switched off one by one in a user-defined order, and restored in
+  reverse order once import recovers.
 - Validated config flow with unique source entities; one config entry per
   installation. If a required source disappears later, setup retries instead of
   failing permanently.
-- Reconfigure source entities and charger phases after installation via
-  **Settings → Devices & services → Simple Energy Management → ⋮ → Reconfigure**,
-  without deleting the entry.
+- Reconfigure source entities, charger phases and air-conditioning shedding after
+  installation via **Settings → Devices & services → Simple Energy Management →
+  ⋮ → Reconfigure**, without deleting the entry.
 - A Lovelace dashboard with gauges, live values, history graphs, charging
-  controls and the grid import limit, shipped as a YAML dashboard that loads on
-  startup when registered in `configuration.yaml`.
+  controls, the grid import limit and air-conditioning shedding controls, shipped
+  as a YAML dashboard that loads on startup when registered in `configuration.yaml`.
 - The management logic is **vendorized** in `vendor/sem.py`: pure Python, no
   Home Assistant imports and no pip requirements. It can be lifted into a
   standalone library later and is unit-tested directly.
@@ -104,7 +108,9 @@ limits); *Energy added this session* starts over from the current charger
 reading. The entry's unique ID is updated if one of the three required source
 entities changes. The EV battery SOC and grid power sensors can also be changed
 or cleared via the integration's **Configure** (options) flow; both flows stay
-in sync for those two fields.
+in sync for those two fields. The **Configure** and **Reconfigure** flows also
+hold the optional air-conditioning switches and shedding delays (see below),
+as do the device page controls.
 
 ## How charging control works
 
@@ -166,11 +172,39 @@ gradually relaxed (0.5 A steps, only while the measured headroom allows it,
 status `grid_limit_recovery`). If the grid power sensor becomes unavailable
 while the limit is active, no new charging current is written.
 
+### Air-conditioning shedding
+
+When the **Grid power limit** is enabled (`> 0 W`) and import is still above it
+after the EV charger has been commanded to 0 A and its current limit has
+reached 0 A, the integration can shed air-conditioning load. Set up to three
+`switch` entities in the order they should be switched off (**Air conditioning 1**
+first, **2** second, **3** third), using the **Air conditioning 1/2/3** selects on
+the device page, the **Air conditioning shedding** dashboard card, or the
+**Configure** / **Reconfigure** forms. Choose **None** (or leave a form field
+empty) to disable a slot. Each select lists all available `switch` entities; the
+same switch cannot be used in two slots.
+
+- **Shed delay** (default 60 s): import must stay above the limit for this long
+  after the charger reaches 0 A before the first switch is turned off.
+- **Step delay** (default 30 s): wait between successive switch-off (or
+  switch-on) actions so grid import can settle; shedding stops as soon as
+  import is at or below the limit, so later units are not switched off.
+- **Restore delay** (default 300 s): import must stay at or below the limit for
+  this long before units switched off by the integration are turned back on in
+  **reverse order**, again spaced by the step delay. Only units this integration
+  switched off are restored; switches that were already off are left alone.
+- If the grid power sensor becomes unavailable, shedding holds its current state
+  without new switch writes. Changing a slot resets the runtime shedding state
+  without switching any air-conditioning unit; saving the Configure or
+  Reconfigure form reloads the integration.
+
 Possible **Status** values: `off`, `surplus`,
 `surplus_start_delay`, `surplus_stop_delay`, `below_minimum`,
 `surplus_unavailable`, `minimal`, `user_defined`, `target_reached`,
 `soc_target_reached`, `grid_limit_delay`, `grid_limit_active`,
-`grid_limit_recovery`, `unknown_mode`.
+`grid_limit_recovery`, `airco_shed_delay`, `airco_shedding`,
+`airco_shed_active`, `airco_restore_delay`, `airco_restoring`,
+`unknown_mode`.
 
 Safety behaviour:
 
@@ -187,6 +221,9 @@ Safety behaviour:
 | Platform | Entity | Purpose |
 |---|---|---|
 | Select | Charge mode | Off / surplus / minimal / user-defined |
+| Select | Air conditioning 1 (first off) | Optional switch shed first (None = disabled) |
+| Select | Air conditioning 2 (second off) | Optional switch shed second (None = disabled) |
+| Select | Air conditioning 3 (third off) | Optional switch shed third (None = disabled) |
 | Number | Charge to add | Charge target in kWh (0–200, 0 = no target; ignored when a car SOC sensor is set) |
 | Number | Charge to SOC | EV battery SOC limit in % (0–100, 0 = no SOC limit) |
 | Number | Grid power limit | Maximum grid import in W (0–20000, 0 = disabled) |
@@ -194,6 +231,9 @@ Safety behaviour:
 | Number | Minimum current | Floor for surplus charging (0–32 A) |
 | Number | Surplus start delay | Seconds surplus must persist before starting (0–1800 s) |
 | Number | Surplus stop delay | Seconds charging is held after surplus disappears (0–1800 s) |
+| Number | Air-conditioning shed delay | Seconds import must stay over the limit after the charger reaches 0 A (0–3600 s, default 60) |
+| Number | Air-conditioning step delay | Seconds between successive switch-off or switch-on actions (0–3600 s, default 30) |
+| Number | Air-conditioning restore delay | Seconds import must stay at or below the limit before restoring (0–3600 s, default 300) |
 | Sensor | Surplus power | Export power, positive when exporting |
 | Sensor | PV power | Huawei inverter output (optional source) |
 | Sensor | Charger power | Charger power (optional source) |
@@ -215,7 +255,7 @@ All control values are saved in the config entry options and survive restarts.
 The integration ships `dashboards/simple_e_management.yaml` as a complete
 Lovelace dashboard (title **Energy management**) with gauges, a **Live power**
 card, a **Power flows** history graph, a **Source devices** overview of the
-wallbox/P1/inverter sources, **Charging control**, **Grid import limit** and a
+wallbox/P1/inverter sources, **Charging control**, **Grid import limit**, **Air conditioning shedding** and a
 short usage note. The **Live power** card lists
 `sensor.simple_energy_management_energy_charged_this_month` and
 `sensor.simple_energy_management_energy_charged_last_month` directly below
