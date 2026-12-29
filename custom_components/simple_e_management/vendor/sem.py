@@ -66,7 +66,8 @@ class AircoDecision:
 
 
 class AircoShedder:
-    """Switch off air-conditioning when stopping the EV charger is not enough.
+    """
+    Switch off air-conditioning when stopping the EV charger is not enough.
 
     Shedding starts only when grid import is above the configured limit and the
     EV charger has been commanded to 0 A and reached 0 A. Configured switches
@@ -100,53 +101,47 @@ class AircoShedder:
         self._under_since = None
         self._step_since = None
 
-    def update(
+    def _shed_decision(
         self,
         *,
         now: float,
-        grid_power_w: float | None,
-        grid_limit_w: float,
         desired_charger_current_a: float,
         charger_current_limit_a: float | None,
         airco_states: Sequence[bool | None],
     ) -> AircoDecision:
-        """Evaluate grid import and return any switch action and status reason."""
-        if grid_limit_w <= 0 or not self.entities:
-            self.reset()
-            return AircoDecision()
-        if grid_power_w is None:
-            # Hold the current shedding state without guessing.
-            return AircoDecision()
-
+        """Return the next switch-off action while grid import is above the limit."""
         charger_stopped = (
             desired_charger_current_a <= 0
             and charger_current_limit_a is not None
             and charger_current_limit_a <= 0
         )
+        if not charger_stopped:
+            self._over_since = None
+            return AircoDecision()
+        if self._over_since is None:
+            self._over_since = now
+        if now - self._over_since < self.shed_delay_s:
+            return AircoDecision(reason="airco_shed_delay")
+        if self._step_since is not None and now - self._step_since < self.step_delay_s:
+            return AircoDecision(reason="airco_shedding")
+        for index, state in enumerate(airco_states):
+            if state is True:
+                self._shed_by_us[index] = True
+                self._step_since = now
+                return AircoDecision(
+                    actions=(("turn_off", self.entities[index]),),
+                    reason="airco_shedding",
+                )
+        reason = "airco_shed_active" if any(self._shed_by_us) else ""
+        return AircoDecision(reason=reason)
 
-        if grid_power_w > grid_limit_w:
-            self._under_since = None
-            if not charger_stopped:
-                self._over_since = None
-                return AircoDecision()
-            if self._over_since is None:
-                self._over_since = now
-            if now - self._over_since < self.shed_delay_s:
-                return AircoDecision(reason="airco_shed_delay")
-            if self._step_since is not None and now - self._step_since < self.step_delay_s:
-                return AircoDecision(reason="airco_shedding")
-            for index, state in enumerate(airco_states):
-                if state is True:
-                    self._shed_by_us[index] = True
-                    self._step_since = now
-                    return AircoDecision(
-                        actions=(("turn_off", self.entities[index]),),
-                        reason="airco_shedding",
-                    )
-            reason = "airco_shed_active" if any(self._shed_by_us) else ""
-            return AircoDecision(reason=reason)
-
-        self._over_since = None
+    def _restore_decision(
+        self,
+        *,
+        now: float,
+        airco_states: Sequence[bool | None],
+    ) -> AircoDecision:
+        """Return the next switch-on action while grid import is below the limit."""
         if not any(self._shed_by_us):
             return AircoDecision()
         if self._under_since is None:
@@ -171,6 +166,36 @@ class AircoShedder:
                 reason="airco_restoring",
             )
         return AircoDecision()
+
+    def update(
+        self,
+        *,
+        now: float,
+        grid_power_w: float | None,
+        grid_limit_w: float,
+        desired_charger_current_a: float,
+        charger_current_limit_a: float | None,
+        airco_states: Sequence[bool | None],
+    ) -> AircoDecision:
+        """Evaluate grid import and return any switch action and status reason."""
+        if grid_limit_w <= 0 or not self.entities:
+            self.reset()
+            return AircoDecision()
+        if grid_power_w is None:
+            # Hold the current shedding state without guessing.
+            return AircoDecision()
+
+        if grid_power_w > grid_limit_w:
+            self._under_since = None
+            return self._shed_decision(
+                now=now,
+                desired_charger_current_a=desired_charger_current_a,
+                charger_current_limit_a=charger_current_limit_a,
+                airco_states=airco_states,
+            )
+
+        self._over_since = None
+        return self._restore_decision(now=now, airco_states=airco_states)
 
 
 @dataclass
@@ -243,7 +268,7 @@ class MonthlyEnergyMeter:
             last_kwh = float(data.get("last_month_kwh") or 0.0)
             source = data.get("last_source_kwh")
             source_kwh = float(source) if source is not None else None
-        except (TypeError, ValueError):
+        except (TypeError, ValueError):  # fmt: skip
             return
         if not (math.isfinite(this_kwh) and math.isfinite(last_kwh)):
             return

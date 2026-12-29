@@ -14,6 +14,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "custom_components"))
 
 from simple_e_management.vendor.sem import (
+    AircoDecision,
     AircoShedder,
     ChargeController,
     ChargeDecision,
@@ -469,7 +470,9 @@ def test_airco_sheds_in_slot_order_and_restores_in_reverse() -> None:
     )
     states = [True, True, True]
 
-    def update(now: float, grid_power_w: float, charger_stopped: bool = True):
+    def update(
+        now: float, grid_power_w: float, *, charger_stopped: bool = True
+    ) -> AircoDecision:
         return shedder.update(
             now=now,
             grid_power_w=grid_power_w,
@@ -546,23 +549,29 @@ def test_airco_stops_shedding_when_import_recovers_after_one_unit() -> None:
 def test_airco_respects_disabled_limit_and_missing_readings() -> None:
     shedder = AircoShedder(["switch.ac1"])
     states = [True]
-    assert shedder.update(
-        now=100,
-        grid_power_w=3200,
-        grid_limit_w=0,
-        desired_charger_current_a=0.0,
-        charger_current_limit_a=0.0,
-        airco_states=states,
-    ).actions == ()
+    assert (
+        shedder.update(
+            now=100,
+            grid_power_w=3200,
+            grid_limit_w=0,
+            desired_charger_current_a=0.0,
+            charger_current_limit_a=0.0,
+            airco_states=states,
+        ).actions
+        == ()
+    )
 
-    assert shedder.update(
-        now=200,
-        grid_power_w=None,
-        grid_limit_w=2600,
-        desired_charger_current_a=0.0,
-        charger_current_limit_a=0.0,
-        airco_states=states,
-    ).actions == ()
+    assert (
+        shedder.update(
+            now=200,
+            grid_power_w=None,
+            grid_limit_w=2600,
+            desired_charger_current_a=0.0,
+            charger_current_limit_a=0.0,
+            airco_states=states,
+        ).actions
+        == ()
+    )
 
 
 def test_airco_skips_manually_off_and_unavailable_units() -> None:
@@ -591,4 +600,3 @@ def test_airco_skips_manually_off_and_unavailable_units() -> None:
     assert shedder.update(**args).actions == (("turn_on", "switch.ac3"),)
     states[2] = True
     assert shedder.update(**{**args, "now": 300}).actions == ()
-

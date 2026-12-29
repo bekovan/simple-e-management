@@ -331,9 +331,7 @@ class SimpleEnergyCoordinator(DataUpdateCoordinator[SEMData]):
                 OPTION_STOP_DELAY_S: self.stop_delay_s,
                 **{
                     key: (
-                        self.airco_slots[index]
-                        if index < len(self.airco_slots)
-                        else ""
+                        self.airco_slots[index] if index < len(self.airco_slots) else ""
                     )
                     for index, key in enumerate(AIRCO_ENTITY_SLOTS)
                 },
@@ -394,18 +392,19 @@ class SimpleEnergyCoordinator(DataUpdateCoordinator[SEMData]):
     async def async_set_airco_entity(self, slot: int, entity_id: str) -> None:
         """Change one ordered air-conditioning switch slot."""
         if not 0 <= slot < len(self.airco_slots):
-            raise ValueError("Unknown air-conditioning slot")
+            msg = "Unknown air-conditioning slot"
+            raise ValueError(msg)
         entity_id = entity_id.strip()
         if entity_id:
             state = self.hass.states.get(entity_id)
             if state is None or split_entity_id(entity_id)[0] != Platform.SWITCH:
-                raise ValueError("Select an existing switch entity")
+                msg = "Select an existing switch entity"
+                raise ValueError(msg)
             if entity_id in (
                 other for index, other in enumerate(self.airco_slots) if index != slot
             ):
-                raise ValueError(
-                    "Each air-conditioning slot must use a different switch"
-                )
+                msg = "Each air-conditioning slot must use a different switch"
+                raise ValueError(msg)
         slots = list(self.airco_slots)
         slots[slot] = entity_id
         self.airco_slots = tuple(slots)

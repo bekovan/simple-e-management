@@ -126,9 +126,7 @@ def _source_schema(*, include_airco: bool = False) -> probatio.Schema:
     fields: dict[Any, Any] = {
         probatio.Required(CONF_P1_POWER_ENTITY): power_selector,
         probatio.Required(CONF_CHARGER_ENERGY_ENTITY): energy_selector,
-        probatio.Required(
-            CONF_CHARGER_CURRENT_LIMIT_ENTITY
-        ): selector.EntitySelector(
+        probatio.Required(CONF_CHARGER_CURRENT_LIMIT_ENTITY): selector.EntitySelector(
             selector.EntitySelectorConfig(domain=[Platform.NUMBER])
         ),
         probatio.Required(
@@ -154,10 +152,16 @@ def _source_schema(*, include_airco: bool = False) -> probatio.Schema:
     }
     if include_airco:
         fields.update(
-            {probatio.Optional(key): AIRCO_SWITCH_SELECTOR for key in AIRCO_ENTITY_SLOTS}
+            {
+                probatio.Optional(key): AIRCO_SWITCH_SELECTOR
+                for key in AIRCO_ENTITY_SLOTS
+            }
         )
         fields.update(
-            {probatio.Optional(key): AIRCO_DELAY_SELECTOR for key in AIRCO_DELAY_DEFAULTS}
+            {
+                probatio.Optional(key): AIRCO_DELAY_SELECTOR
+                for key in AIRCO_DELAY_DEFAULTS
+            }
         )
     return probatio.Schema(fields)
 
@@ -244,8 +248,7 @@ class SimpleEnergyManagementConfigFlow(config_entries.ConfigFlow, domain=DOMAIN)
                 data = {
                     key: value
                     for key, value in user_input.items()
-                    if key not in AIRCO_ENTITY_SLOTS
-                    and key not in AIRCO_DELAY_DEFAULTS
+                    if key not in AIRCO_ENTITY_SLOTS and key not in AIRCO_DELAY_DEFAULTS
                 }
                 return self.async_update_reload_and_abort(
                     entry,
@@ -306,9 +309,7 @@ class SimpleEnergyManagementOptionsFlow(OptionsFlowWithReload):
         (CONF_GRID_POWER_ENTITY, GRID_POWER_SELECTOR),
     )
     AIRCO_SOURCES = tuple((key, AIRCO_SWITCH_SELECTOR) for key in AIRCO_ENTITY_SLOTS)
-    AIRCO_DELAYS = tuple(
-        (key, AIRCO_DELAY_SELECTOR) for key in AIRCO_DELAY_DEFAULTS
-    )
+    AIRCO_DELAYS = tuple((key, AIRCO_DELAY_SELECTOR) for key in AIRCO_DELAY_DEFAULTS)
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
